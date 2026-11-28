@@ -7,7 +7,7 @@ plugins {
 }
 
 // Bump for every release. CI can override it for test-only builds (-PzoomifyTestVersionCode=N); those are never published.
-val zoomifyVersionCode = 18
+val zoomifyVersionCode = 19
 
 android {
     namespace = "com.zoomify.camera"
@@ -18,7 +18,7 @@ android {
         minSdk = 30          // Android 11: CONTROL_ZOOM_RATIO, i.e. seamless 0.5x <-> 1x on multi-lens phones
         targetSdk = 36
         versionCode = (project.findProperty("zoomifyTestVersionCode") as String?)?.toInt() ?: zoomifyVersionCode
-        versionName = "1.2-beta.16"
+        versionName = "1.2-beta.17"
     }
 
     buildTypes {
@@ -80,6 +80,8 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.exifinterface:exifinterface:1.3.7")
+    // Not used directly: pins the fragment library some dependencies pull in at 1.1.0, which Play flags as outdated.
+    implementation("androidx.fragment:fragment:1.8.5")
 
     testImplementation("junit:junit:4.13.2")
 }
