@@ -1589,6 +1589,9 @@ class CameraController(private val activity: ComponentActivity) {
     private var segmentHopPending = false
     private val segmentFiles = mutableListOf<File>()
     private var segmentName = ""
+    /** Uncut sound: one microphone recording for the whole video, and when each video segment really started. */
+    private var labAudio: LabAudioRecorder? = null
+    private val segmentStarts = mutableListOf<Long>()
 
     private fun startSegmentedRecording() {
         if (videoCapture == null) return
@@ -1604,6 +1607,12 @@ class CameraController(private val activity: ComponentActivity) {
         recordingStartedAt = SystemClock.elapsedRealtime()
         buzz(25)
         toast = "Lab recording · lens switching on"
+        segmentStarts.clear()
+        val hasMic = ContextCompat.checkSelfPermission(activity, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        labAudio = if (micEnabled && hasMic) {
+            LabAudioRecorder(File(activity.cacheDir, "lab_audio.m4a").also { it.delete() }).also { it.start() }
+        } else null
         startSegment()
     }
 
@@ -1614,8 +1623,18 @@ class CameraController(private val activity: ComponentActivity) {
         val hasMic = ContextCompat.checkSelfPermission(activity, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
         val pending = capture.output.prepareRecording(activity, FileOutputOptions.Builder(file).build())
-        val withAudio = if (micEnabled && hasMic) pending.withAudioEnabled() else pending
+        // The sound comes from LabAudioRecorder for the whole video; segments carry picture only.
+        val withAudio = if (labAudio == null && micEnabled && hasMic) pending.withAudioEnabled() else pending
+        val slot = segmentStarts.size
+        segmentStarts += 0L
         recording = withAudio.start(mainExecutor) { event ->
+            // When this segment started, on the System.nanoTime clock: "now minus what's been recorded so far".
+            // Event delivery can only make that later, so the earliest estimate is the most accurate.
+            val recorded = event.recordingStats.recordedDurationNanos
+            if (recorded > 0) {
+                val estimate = System.nanoTime() - recorded
+                if (segmentStarts[slot] == 0L || estimate < segmentStarts[slot]) segmentStarts[slot] = estimate
+            }
             if (event !is VideoRecordEvent.Finalize) return@start
             recording = null
             if (segmentHopPending && isRecording) continueAfterSegment() else finishSegmentedRecording()
@@ -1675,10 +1694,25 @@ class CameraController(private val activity: ComponentActivity) {
         }
         val files = segmentFiles.toList()
         segmentFiles.clear()
+        val starts = segmentStarts.toList()
+        val audio = labAudio
+        labAudio = null
         val name = segmentName
         toast = if (files.size > 1) "Joining ${files.size} lens segments…" else "Saving video…"
         ioExecutor.execute {
-            var uri = MediaStoreHelper.saveJoinedVideo(activity, files, name)
+            var uri: Uri? = null
+            if (audio != null) {
+                audio.stop()
+                val audioFile = File(activity.cacheDir, "lab_audio.m4a")
+                if (audio.ok) {
+                    uri = MediaStoreHelper.saveRealTimeVideo(
+                        activity, files.mapIndexed { i, f -> f to (starts.getOrNull(i) ?: 0L) }, audioFile, audio.startNanos, name,
+                    )
+                }
+                if (uri == null) Log.w("Zoomify", "Uncut-sound join failed; saving without the separate sound")
+                audioFile.delete()
+            }
+            if (uri == null) uri = MediaStoreHelper.saveJoinedVideo(activity, files, name)
             var separate = false
             if (uri == null && files.size > 1) {
                 separate = true

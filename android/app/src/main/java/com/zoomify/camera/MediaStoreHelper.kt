@@ -151,6 +151,148 @@ object MediaStoreHelper {
         }
     }
 
+    /**
+     * MegaCam Lab, uncut sound: joins video-only segments with one continuous audio recording. Each segment is
+     * placed at the real time it started ([segments] holds each file with its start on the System.nanoTime clock,
+     * like [audioStartNanos]), so picture and sound stay in sync: the gap during a lens switch shows as the
+     * previous frame held while the sound continues. Returns null if it can't be done (the caller falls back).
+     */
+    fun saveRealTimeVideo(
+        context: Context, segments: List<Pair<File, Long>>, audio: File, audioStartNanos: Long, name: String,
+    ): Uri? {
+        val parts = segments.filter { it.first.length() > 0 }
+        // Every segment needs a known start time, or it couldn't be placed on the timeline.
+        if (parts.isEmpty() || parts.any { it.second <= 0L } || audio.length() == 0L || audioStartNanos <= 0L) return null
+        fun trackFormat(f: File, prefix: String): MediaFormat? {
+            val ex = MediaExtractor()
+            return try {
+                ex.setDataSource(f.absolutePath)
+                (0 until ex.trackCount).map { ex.getTrackFormat(it) }
+                    .firstOrNull { it.getString(MediaFormat.KEY_MIME)?.startsWith(prefix) == true }
+            } catch (e: Exception) { null } finally { ex.release() }
+        }
+        val firstVideo = trackFormat(parts[0].first, "video/") ?: return null
+        val audioFormat = trackFormat(audio, "audio/") ?: return null
+        val sameShape = parts.all { (f, _) ->
+            val v = trackFormat(f, "video/")
+            v != null && v.getString(MediaFormat.KEY_MIME) == firstVideo.getString(MediaFormat.KEY_MIME) &&
+                v.getInteger(MediaFormat.KEY_WIDTH) == firstVideo.getInteger(MediaFormat.KEY_WIDTH) &&
+                v.getInteger(MediaFormat.KEY_HEIGHT) == firstVideo.getInteger(MediaFormat.KEY_HEIGHT)
+        }
+        if (!sameShape) return null
+        val rotation = runCatching {
+            MediaMetadataRetriever().run {
+                try { setDataSource(parts[0].first.absolutePath); extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toInt() ?: 0 }
+                finally { release() }
+            }
+        }.getOrDefault(0)
+        // Common timeline: zero at the earliest start (audio or first video segment).
+        val zero = minOf(audioStartNanos, parts.minOf { it.second })
+
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+            put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, FOLDER)
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+        var ok = false
+        try {
+            resolver.openFileDescriptor(uri, "rw")?.use { pfd ->
+                val muxer = MediaMuxer(pfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                try {
+                    muxer.setOrientationHint(rotation)
+                    val videoOut = muxer.addTrack(firstVideo)
+                    val audioOut = muxer.addTrack(audioFormat)
+                    muxer.start()
+                    // Samples are written interleaved by time (video and audio alternating), so the muxer never
+                    // has to hold a whole track in memory.
+                    class Source(val files: List<Pair<File, Long>>, val prefix: String, val out: Int, capacity: Int) {
+                        val buffer: ByteBuffer = ByteBuffer.allocate(capacity)
+                        val info = MediaCodec.BufferInfo()
+                        var has = false
+                        private var index = -1
+                        private var ex: MediaExtractor? = null
+                        private var offsetUs = 0L
+                        private var firstUs = -1L
+                        private var lastPts = -1L
+
+                        private fun open(): Boolean {
+                            ex?.release(); ex = null
+                            while (++index < files.size) {
+                                val e = MediaExtractor()
+                                try {
+                                    e.setDataSource(files[index].first.absolutePath)
+                                    val track = (0 until e.trackCount).firstOrNull {
+                                        e.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith(prefix) == true
+                                    }
+                                    if (track != null) {
+                                        e.selectTrack(track)
+                                        ex = e
+                                        offsetUs = (files[index].second - zero) / 1000
+                                        firstUs = -1L
+                                        return true
+                                    }
+                                } catch (x: Exception) { /* unreadable segment: skip it */ }
+                                e.release()
+                            }
+                            return false
+                        }
+
+                        /** Loads the next sample (strictly increasing timestamps) into buffer/info. */
+                        fun next() {
+                            has = false
+                            while (true) {
+                                val e = ex ?: if (open()) ex!! else return
+                                val size = e.readSampleData(buffer, 0)
+                                if (size < 0) { if (!open()) return; continue }
+                                if (firstUs < 0) firstUs = e.sampleTime
+                                val pts = offsetUs + (e.sampleTime - firstUs)
+                                val flags = if (e.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                                e.advance()
+                                if (pts > lastPts) {
+                                    info.set(0, size, pts, flags)
+                                    lastPts = pts
+                                    has = true
+                                    return
+                                }
+                            }
+                        }
+
+                        fun close() { ex?.release(); ex = null }
+                    }
+                    val video = Source(parts, "video/", videoOut, 8 * 1024 * 1024)
+                    val sound = Source(listOf(audio to audioStartNanos), "audio/", audioOut, 512 * 1024)
+                    try {
+                        video.next(); sound.next()
+                        while (video.has || sound.has) {
+                            val src = when {
+                                !sound.has -> video
+                                !video.has -> sound
+                                video.info.presentationTimeUs <= sound.info.presentationTimeUs -> video
+                                else -> sound
+                            }
+                            muxer.writeSampleData(src.out, src.buffer, src.info)
+                            src.next()
+                        }
+                    } finally { video.close(); sound.close() }
+                    muxer.stop()
+                    ok = true
+                } finally { runCatching { muxer.release() } }
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("Zoomify", "Joining segments with continuous audio failed", e)
+        }
+        return if (ok) {
+            resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+            uri
+        } else {
+            resolver.delete(uri, null, null)
+            null
+        }
+    }
+
     /** Copies a finished MP4 into DCIM/MegaCam. */
     fun copyVideoToGallery(context: Context, file: File, name: String): Uri? {
         val resolver = context.contentResolver
