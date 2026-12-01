@@ -141,17 +141,10 @@ private fun Stage(controller: CameraController, glass: LiquidGlass) {
             frame?.let { bitmap ->
                 val image = remember(bitmap) { bitmap.asImageBitmap() }
                 if (BuildConfig.SMOOTH_LENS_HOP) {
-                    // Lab: no blur; the last frame keeps following the zoom gesture while the other lens starts,
-                    // so the zoom never visibly stops. Zooming out below the frame's own view, its edges are filled
-                    // with a soft, blurred copy of itself (as flagship transitions do).
-                    val scale = (controller.zoomUi.zoom / frameZoom).coerceIn(0.3f, 4f)
-                    if (scale < 0.999f) {
-                        Image(
-                            bitmap = image, contentDescription = null, contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
-                                .then(if (Build.VERSION.SDK_INT >= 31) Modifier.blur(28.dp) else Modifier),
-                        )
-                    }
+                    // Lab: no blur; zooming in, the last frame keeps following the gesture while the other lens
+                    // starts, so the zoom never visibly stops. Zooming out it holds still (it can't show a wider
+                    // view) and the zoom continues live on the wider lens once it's running.
+                    val scale = (controller.zoomUi.zoom / frameZoom).coerceIn(1f, 4f)
                     Image(
                         bitmap = image, contentDescription = null, contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize().graphicsLayer { scaleX = scale; scaleY = scale },

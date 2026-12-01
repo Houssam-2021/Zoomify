@@ -93,6 +93,9 @@ private const val CROP_SHARPEN = 0.35f
 /** Lens switching during a recording (see maybeHopLens). Off: CameraX's recorder froze after the rebind. */
 private const val RECORDING_LENS_SWITCH = false
 
+/** Lab: where the zoom holds while the ultra-wide starts (just below the 0.97x switch point, so no hop back). */
+private const val ULTRA_WIDE_HOLD_ZOOM = 0.95f
+
 /** Stepped camera zoom with GPU fill while zooming (beta.13–15). Off: the zoom felt less elastic. */
 private const val STEPPED_CAMERA_ZOOM = false
 
@@ -1059,6 +1062,13 @@ class CameraController(private val activity: ComponentActivity) {
         lensHopInProgress = true
         freezeZoom = zoomUi.zoom
         freezeFrame = previewView.bitmap
+        val widerLens = (next?.ratio ?: 1f) < (activeLens?.ratio ?: 1f)
+        if (BuildConfig.SMOOTH_LENS_HOP && widerLens) {
+            // Lab, zooming out to a wider lens: a frozen frame can't show a wider view, so the zoom holds just
+            // inside the new lens's range while it starts, then continues live on it (no shrinking picture).
+            heldZoomTarget = zoomAnimator.targetZoom
+            zoomAnimator.snapTo(min(zoomUi.zoom, ULTRA_WIDE_HOLD_ZOOM))
+        }
         activeLens = next
         activity.lifecycleScope.launch {
             bind(keepZoom = true)
@@ -1069,6 +1079,7 @@ class CameraController(private val activity: ComponentActivity) {
             lastHardwareZoom = -1f
             onZoomFrame(zoomUi.zoom, 0f)
             freezeFrame = null
+            heldZoomTarget?.let { target -> heldZoomTarget = null; zoomAnimator.animateTo(target) }
         }
     }
 
@@ -1117,7 +1128,13 @@ class CameraController(private val activity: ComponentActivity) {
     }
 
     /** Velora: presets, the dial and the keyboard all just set the target; the spring does the rest. */
-    fun setZoom(value: Float) = zoomAnimator.animateTo(value)
+    fun setZoom(value: Float) {
+        // While a Lab zoom-out hop holds the zoom, remember the latest wish and apply it once the new lens is live.
+        if (heldZoomTarget != null) heldZoomTarget = value else zoomAnimator.animateTo(value)
+    }
+
+    /** Lab: the zoom target to resume once a hop to a wider lens has finished (the zoom holds meanwhile). */
+    private var heldZoomTarget: Float? = null
 
     fun selectPreset(value: Float) {
         setZoom(value)
