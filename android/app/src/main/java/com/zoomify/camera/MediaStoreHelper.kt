@@ -1,6 +1,11 @@
 package com.zoomify.camera
 
 import android.content.ContentValues
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaMetadataRetriever
+import android.media.MediaMuxer
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -14,6 +19,7 @@ import androidx.camera.video.MediaStoreOutputOptions
 import androidx.exifinterface.media.ExifInterface
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.ByteBuffer
 
 object MediaStoreHelper {
     private const val FOLDER = "DCIM/MegaCam"
@@ -29,6 +35,140 @@ object MediaStoreHelper {
         return ImageCapture.OutputFileOptions.Builder(
             context.contentResolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values,
         ).setMetadata(metadata).build()
+    }
+
+    /**
+     * MegaCam Lab: joins the segments of a recording that switched lens (one MP4 per lens, same codec settings)
+     * into one video in the gallery, without re-encoding: samples are copied and their timestamps shifted so each
+     * segment follows the previous one. Returns null if they can't be joined (e.g. different resolutions); the
+     * caller then saves them separately. A single segment is simply copied.
+     */
+    fun saveJoinedVideo(context: Context, segments: List<File>, name: String): Uri? {
+        val parts = segments.filter { it.length() > 0 }
+        if (parts.isEmpty()) return null
+        if (parts.size == 1) return copyVideoToGallery(context, parts[0], name)
+        fun formats(f: File): Pair<MediaFormat?, MediaFormat?> {
+            val ex = MediaExtractor()
+            return try {
+                ex.setDataSource(f.absolutePath)
+                var video: MediaFormat? = null
+                var audio: MediaFormat? = null
+                for (i in 0 until ex.trackCount) {
+                    val fmt = ex.getTrackFormat(i)
+                    val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
+                    if (mime.startsWith("video/") && video == null) video = fmt
+                    if (mime.startsWith("audio/") && audio == null) audio = fmt
+                }
+                video to audio
+            } catch (e: Exception) { null to null } finally { ex.release() }
+        }
+        val all = parts.map(::formats)
+        val (firstVideo, firstAudio) = all[0]
+        if (firstVideo == null) return null
+        val sameShape = all.all { (v, a) ->
+            v != null && v.getString(MediaFormat.KEY_MIME) == firstVideo.getString(MediaFormat.KEY_MIME) &&
+                v.getInteger(MediaFormat.KEY_WIDTH) == firstVideo.getInteger(MediaFormat.KEY_WIDTH) &&
+                v.getInteger(MediaFormat.KEY_HEIGHT) == firstVideo.getInteger(MediaFormat.KEY_HEIGHT) &&
+                (a == null) == (firstAudio == null)
+        }
+        if (!sameShape) return null
+        val rotation = runCatching {
+            MediaMetadataRetriever().run {
+                try { setDataSource(parts[0].absolutePath); extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toInt() ?: 0 }
+                finally { release() }
+            }
+        }.getOrDefault(0)
+
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+            put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, FOLDER)
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+        var ok = false
+        try {
+            resolver.openFileDescriptor(uri, "rw")?.use { pfd ->
+                val muxer = MediaMuxer(pfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                try {
+                    muxer.setOrientationHint(rotation)
+                    val videoOut = muxer.addTrack(firstVideo)
+                    val audioOut = firstAudio?.let { muxer.addTrack(it) } ?: -1
+                    muxer.start()
+                    val buffer = ByteBuffer.allocate(8 * 1024 * 1024)
+                    val info = MediaCodec.BufferInfo()
+                    var offsetUs = 0L
+                    for (part in parts) {
+                        val ex = MediaExtractor()
+                        try {
+                            ex.setDataSource(part.absolutePath)
+                            val map = HashMap<Int, Int>()
+                            for (i in 0 until ex.trackCount) {
+                                val mime = ex.getTrackFormat(i).getString(MediaFormat.KEY_MIME) ?: continue
+                                val out = when {
+                                    mime.startsWith("video/") && videoOut >= 0 && map.values.none { it == videoOut } -> videoOut
+                                    mime.startsWith("audio/") && audioOut >= 0 && map.values.none { it == audioOut } -> audioOut
+                                    else -> continue
+                                }
+                                ex.selectTrack(i)
+                                map[i] = out
+                            }
+                            var startUs = -1L
+                            var lastUs = 0L
+                            while (true) {
+                                val size = ex.readSampleData(buffer, 0)
+                                if (size < 0) break
+                                val out = map[ex.sampleTrackIndex]
+                                if (out != null) {
+                                    if (startUs < 0) startUs = ex.sampleTime
+                                    val pts = ex.sampleTime - startUs
+                                    if (pts >= 0) {
+                                        info.set(0, size, offsetUs + pts,
+                                            if (ex.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+                                        muxer.writeSampleData(out, buffer, info)
+                                        if (pts > lastUs) lastUs = pts
+                                    }
+                                }
+                                ex.advance()
+                            }
+                            offsetUs += lastUs + 33_333L   // the next segment starts one frame after this one ends
+                        } finally { ex.release() }
+                    }
+                    muxer.stop()
+                    ok = true
+                } finally { runCatching { muxer.release() } }
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("Zoomify", "Joining recording segments failed", e)
+        }
+        return if (ok) {
+            resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+            uri
+        } else {
+            resolver.delete(uri, null, null)
+            null
+        }
+    }
+
+    /** Copies a finished MP4 into DCIM/MegaCam. */
+    fun copyVideoToGallery(context: Context, file: File, name: String): Uri? {
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+            put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, FOLDER)
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+        return try {
+            resolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out) } }
+            resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+            uri
+        } catch (e: Exception) {
+            resolver.delete(uri, null, null)
+            null
+        }
     }
 
     fun videoOutputOptions(context: Context, name: String): MediaStoreOutputOptions {

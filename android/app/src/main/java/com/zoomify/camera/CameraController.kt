@@ -43,6 +43,7 @@ import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.FallbackStrategy
+import androidx.camera.video.FileOutputOptions
 import androidx.camera.video.QualitySelector
 import androidx.camera.video.Recorder
 import androidx.camera.video.Recording
@@ -458,7 +459,7 @@ class CameraController(private val activity: ComponentActivity) {
 
     private fun bind(keepZoom: Boolean) {
         val provider = provider ?: return
-        if (isRecording) return
+        if (isRecording && !segmentSwitch) return
         val previousZoom = zoomAnimator.targetZoom
         val front = lensFacing == CameraSelector.LENS_FACING_FRONT
         val mainSelector = if (front) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
@@ -1050,6 +1051,7 @@ class CameraController(private val activity: ComponentActivity) {
             // Switching camera mid-recording froze the video on CameraX's shared preview/video stream (Galaxy A36,
             // 1.2-beta.7/8): the recorder doesn't reconnect after the rebind. Off until MegaCam encodes the video
             // itself; hopDuringRecording() is kept for that.
+            if (BuildConfig.SMOOTH_LENS_HOP) return hopBetweenSegments(next)
             if (!RECORDING_LENS_SWITCH) {
                 if (!lensLockNoticeShown) {
                     lensLockNoticeShown = true
@@ -1495,6 +1497,7 @@ class CameraController(private val activity: ComponentActivity) {
     @SuppressLint("MissingPermission")
     @kotlin.OptIn(androidx.camera.video.ExperimentalPersistentRecording::class)
     private fun startRecording() {
+        if (BuildConfig.SMOOTH_LENS_HOP) return startSegmentedRecording()
         val capture = videoCapture ?: return
         horizonLock.targetRotation = targetRotation
         val pending = capture.output.prepareRecording(activity, MediaStoreHelper.videoOutputOptions(activity, newName("MegaCam_")))
@@ -1541,6 +1544,10 @@ class CameraController(private val activity: ComponentActivity) {
     }
 
     private fun stopRecording() {
+        if (BuildConfig.SMOOTH_LENS_HOP && segmentRecording) {
+            stopSegmentedRecording()
+            return
+        }
         lastRecordingLenses = synchronized(recordingLenses) {
             if (recordingLenses.isEmpty()) "not reported by this phone" else recordingLenses.joinToString(" → ")
         }
@@ -1549,6 +1556,144 @@ class CameraController(private val activity: ComponentActivity) {
         isRecording = false
         buzz(20)
     }
+
+    // region MegaCam Lab: recording in segments so the lens can change mid-recording
+
+    /*
+     * CameraX's recorder doesn't survive the camera being swapped mid-recording on phones like the Galaxy A36
+     * (separate ultra-wide camera): the video froze. Lab records one segment per lens instead: at a lens switch the
+     * current segment is finished, the other camera is bound (starting at the same framing, as in preview) and a new
+     * segment starts. On stop, the segments are joined into one MP4 without re-encoding. Each switch drops the
+     * ~0.5–1 s it takes to stop, rebind and restart; the joined video cuts straight from one lens to the other.
+     */
+    private var segmentRecording = false
+    private var segmentSwitch = false
+    private var segmentHopTarget: SeparateLens? = null
+    private var segmentHopPending = false
+    private val segmentFiles = mutableListOf<File>()
+    private var segmentName = ""
+
+    private fun startSegmentedRecording() {
+        if (videoCapture == null) return
+        horizonLock.targetRotation = targetRotation
+        segmentFiles.forEach { it.delete() }
+        segmentFiles.clear()
+        segmentName = newName("MegaCam_")
+        segmentRecording = true
+        processor.resetVideoClock()
+        recordingLenses.clear()
+        recordingLenses += "camera " + (activeLens?.id ?: "main")
+        isRecording = true
+        recordingStartedAt = SystemClock.elapsedRealtime()
+        buzz(25)
+        toast = "Lab recording · lens switching on"
+        startSegment()
+    }
+
+    private fun startSegment() {
+        val capture = videoCapture ?: return finishSegmentedRecording()
+        val file = File(activity.cacheDir, "lab_segment_${segmentFiles.size}.mp4").also { it.delete() }
+        segmentFiles += file
+        val hasMic = ContextCompat.checkSelfPermission(activity, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        val pending = capture.output.prepareRecording(activity, FileOutputOptions.Builder(file).build())
+        val withAudio = if (micEnabled && hasMic) pending.withAudioEnabled() else pending
+        recording = withAudio.start(mainExecutor) { event ->
+            if (event !is VideoRecordEvent.Finalize) return@start
+            recording = null
+            if (segmentHopPending && isRecording) continueAfterSegment() else finishSegmentedRecording()
+        }
+    }
+
+    /** Zoom crossed a lens while recording: end this segment; the switch happens when it's finalised. */
+    private fun hopBetweenSegments(next: SeparateLens?) {
+        if (segmentHopPending || recording == null) return
+        lensHopInProgress = true
+        freezeZoom = zoomUi.zoom
+        freezeFrame = previewView.bitmap
+        if ((next?.ratio ?: 1f) < (activeLens?.ratio ?: 1f)) {
+            heldZoomTarget = zoomAnimator.targetZoom
+            zoomAnimator.snapTo(min(zoomUi.zoom, ULTRA_WIDE_HOLD_ZOOM))
+        }
+        segmentHopTarget = next
+        segmentHopPending = true
+        recording?.stop()
+    }
+
+    private fun continueAfterSegment() {
+        segmentHopPending = false
+        activeLens = segmentHopTarget
+        segmentSwitch = true
+        try { bind(keepZoom = true) } finally { segmentSwitch = false }
+        recordingLenses += "camera " + (activeLens?.id ?: "main")
+        activity.lifecycleScope.launch {
+            val startFrames = processor.previewFrames
+            val started = SystemClock.elapsedRealtime()
+            while (processor.previewFrames < startFrames + 2 && SystemClock.elapsedRealtime() - started < 1500) delay(16)
+            lensHopInProgress = false
+            lastHardwareZoom = -1f
+            onZoomFrame(zoomUi.zoom, 0f)
+            freezeFrame = null
+            heldZoomTarget?.let { target -> heldZoomTarget = null; zoomAnimator.animateTo(target) }
+            if (isRecording) startSegment() else finishSegmentedRecording()
+        }
+    }
+
+    private fun stopSegmentedRecording() {
+        lastRecordingLenses = synchronized(recordingLenses) { recordingLenses.joinToString(" → ") }
+        isRecording = false
+        buzz(20)
+        // Finishing happens when the last segment is finalised (or right away if none is running).
+        if (recording != null) recording?.stop() else if (!segmentHopPending) finishSegmentedRecording()
+        segmentHopPending = false
+    }
+
+    /** Joins the segments into one video in the gallery (or saves them separately if they can't be joined). */
+    private fun finishSegmentedRecording() {
+        if (!segmentRecording) return
+        segmentRecording = false
+        isRecording = false
+        if (lensHopInProgress && freezeFrame != null) {
+            // Stopped in the middle of a lens switch: stay on the current lens and release the held picture.
+            lensHopInProgress = false
+            freezeFrame = null
+            heldZoomTarget?.let { target -> heldZoomTarget = null; zoomAnimator.animateTo(target) }
+        }
+        val files = segmentFiles.toList()
+        segmentFiles.clear()
+        val name = segmentName
+        toast = if (files.size > 1) "Joining ${files.size} lens segments…" else "Saving video…"
+        ioExecutor.execute {
+            var uri = MediaStoreHelper.saveJoinedVideo(activity, files, name)
+            var separate = false
+            if (uri == null && files.size > 1) {
+                separate = true
+                files.filter { it.length() > 0 }.forEachIndexed { i, f ->
+                    MediaStoreHelper.copyVideoToGallery(activity, f, "${name}_part${i + 1}")?.let { uri = it }
+                }
+            }
+            files.forEach { it.delete() }
+            val saved = uri
+            val bitmap = saved?.let { MediaStoreHelper.loadThumbnail(activity, it) }
+            val recorded = saved?.let { MediaStoreHelper.recordedFrameRate(activity, it) }
+            mainExecutor.execute {
+                if (saved == null) {
+                    toast = "Recording failed"
+                } else {
+                    lastCapture = LastCapture(saved, isVideo = true)
+                    if (bitmap != null) thumbnail = bitmap
+                    lastRecordingFps = recorded?.let { "%.1f fps (%d frames)".format(Locale.US, it.first, it.second) } ?: "unknown"
+                    toast = when {
+                        separate -> "Lenses recorded at different sizes · saved as ${files.size} videos"
+                        files.size > 1 -> "Video saved · ${files.size} lenses joined"
+                        else -> "Video saved"
+                    }
+                }
+            }
+        }
+    }
+
+    // endregion
 
     fun openLastInGallery() {
         val last = lastCapture ?: return
