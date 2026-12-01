@@ -1045,7 +1045,9 @@ class CameraController(private val activity: ComponentActivity) {
      */
     private fun maybeHopLens() {
         if (separateLenses.isEmpty() || lensHopInProgress || !hardwareAssist) return
-        val next = lensFor(zoomAnimator.targetZoom)
+        // Lab: switch when the zoom on screen reaches the lens boundary, not when the target is set, so a jump from
+        // 20x to 0.6x glides down to 1x on the main camera first (and 0.6x to 20x up to 1x on the ultra-wide).
+        val next = lensFor(if (BuildConfig.SMOOTH_LENS_HOP) zoomUi.zoom else zoomAnimator.targetZoom)
         if (next == activeLens) return
         if (isRecording) {
             // Switching camera mid-recording froze the video on CameraX's shared preview/video stream (Galaxy A36,
@@ -1064,13 +1066,7 @@ class CameraController(private val activity: ComponentActivity) {
         lensHopInProgress = true
         freezeZoom = zoomUi.zoom
         freezeFrame = previewView.bitmap
-        val widerLens = (next?.ratio ?: 1f) < (activeLens?.ratio ?: 1f)
-        if (BuildConfig.SMOOTH_LENS_HOP && widerLens) {
-            // Lab, zooming out to a wider lens: a frozen frame can't show a wider view, so the zoom holds just
-            // inside the new lens's range while it starts, then continues live on it (no shrinking picture).
-            heldZoomTarget = zoomAnimator.targetZoom
-            zoomAnimator.snapTo(min(zoomUi.zoom, ULTRA_WIDE_HOLD_ZOOM))
-        }
+        if (BuildConfig.SMOOTH_LENS_HOP) holdZoomForHop(next)
         activeLens = next
         activity.lifecycleScope.launch {
             bind(keepZoom = true)
@@ -1133,6 +1129,27 @@ class CameraController(private val activity: ComponentActivity) {
     fun setZoom(value: Float) {
         // While a Lab zoom-out hop holds the zoom, remember the latest wish and apply it once the new lens is live.
         if (heldZoomTarget != null) heldZoomTarget = value else zoomAnimator.animateTo(value)
+    }
+
+    /**
+     * Lab: while the other lens starts, the zoom holds at the switch point and resumes on the new lens. Zooming out
+     * it always holds (a frozen frame can't show a wider view, so it would shrink). Zooming in it holds only for a
+     * long jump (e.g. a tap from 0.6x to 20x), where following the target would stretch the frozen frame; a normal
+     * drag keeps following it, which looks continuous.
+     */
+    private fun holdZoomForHop(next: SeparateLens?) {
+        val target = zoomAnimator.targetZoom
+        val wider = (next?.ratio ?: 1f) < (activeLens?.ratio ?: 1f)
+        when {
+            wider -> {
+                heldZoomTarget = target
+                zoomAnimator.snapTo(min(zoomUi.zoom, ULTRA_WIDE_HOLD_ZOOM))
+            }
+            target > zoomUi.zoom * 1.25f -> {
+                heldZoomTarget = target
+                zoomAnimator.snapTo(max(zoomUi.zoom, 1f))
+            }
+        }
     }
 
     /** Lab: the zoom target to resume once a hop to a wider lens has finished (the zoom holds meanwhile). */
@@ -1611,10 +1628,7 @@ class CameraController(private val activity: ComponentActivity) {
         lensHopInProgress = true
         freezeZoom = zoomUi.zoom
         freezeFrame = previewView.bitmap
-        if ((next?.ratio ?: 1f) < (activeLens?.ratio ?: 1f)) {
-            heldZoomTarget = zoomAnimator.targetZoom
-            zoomAnimator.snapTo(min(zoomUi.zoom, ULTRA_WIDE_HOLD_ZOOM))
-        }
+        holdZoomForHop(next)
         segmentHopTarget = next
         segmentHopPending = true
         recording?.stop()
