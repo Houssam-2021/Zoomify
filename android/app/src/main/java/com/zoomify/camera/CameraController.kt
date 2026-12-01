@@ -100,6 +100,8 @@ private const val UNCUT_SOUND = false
 /** Lab: the blur into and out of a lens-switch cut while recording. */
 private const val CUT_BLUR_IN_MS = 120L
 private const val CUT_BLUR_HOLD_MS = 90L
+/** Lab: shortest a lens segment may be before it's stopped; stopped sooner, the encoder may not have kept it. */
+private const val MIN_SEGMENT_NS = 1_000_000_000L
 
 /** Live Photo (Lab): seconds of video kept before and after the shot, and the longest idle buffer. */
 private const val LIVE_BEFORE_MS = 1500L
@@ -1127,9 +1129,7 @@ class CameraController(private val activity: ComponentActivity) {
         activeLens = next
         activity.lifecycleScope.launch {
             bind(keepZoom = true)
-            val startFrames = processor.previewFrames
-            val started = SystemClock.elapsedRealtime()
-            while (processor.previewFrames < startFrames + 2 && SystemClock.elapsedRealtime() - started < 1500) delay(16)
+            awaitNewLensAtZoom()
             lensHopInProgress = false
             lastHardwareZoom = -1f
             onZoomFrame(zoomUi.zoom, 0f)
@@ -1207,6 +1207,28 @@ class CameraController(private val activity: ComponentActivity) {
                 zoomAnimator.snapTo(max(zoomUi.zoom, 1f))
             }
         }
+    }
+
+    /**
+     * After a lens hop's rebind: ask the new camera for the zoom on screen right away and keep the freeze-frame up
+     * until its frames really come at that zoom. Before, the first frames came at the lens's own native zoom (the
+     * whole 0.6x picture), so the view flashed out to 0.6x and back before gliding.
+     */
+    private suspend fun awaitNewLensAtZoom() {
+        val base = activeLens?.ratio ?: 1f
+        val wanted = if (hardwareAssist) (zoomUi.zoom / base).coerceIn(hardwareMinZoom, max(hardwareMinZoom, hardwareMaxZoom)) else 1f
+        resultZoomRatio = null
+        camera?.cameraControl?.setZoomRatio(wanted)
+        lastHardwareZoom = wanted
+        lastHardwareZoomAt = SystemClock.uptimeMillis()
+        val startFrames = processor.previewFrames
+        val started = SystemClock.elapsedRealtime()
+        fun zoomApplied() = resultZoomRatio?.let { abs(it - wanted) < wanted * 0.03f } ?: false
+        while ((processor.previewFrames < startFrames + 2 || !zoomApplied()) &&
+            SystemClock.elapsedRealtime() - started < 1500) delay(16)
+        // The preview lags the capture results by a frame or two.
+        val applied = processor.previewFrames
+        while (processor.previewFrames < applied + 2 && SystemClock.elapsedRealtime() - started < 1700) delay(16)
     }
 
     /** Lab: the zoom target to resume once a hop to a wider lens has finished (the zoom holds meanwhile). */
@@ -1727,9 +1749,22 @@ class CameraController(private val activity: ComponentActivity) {
     /** Uncut sound: one microphone recording for the whole video, and when each video segment really started. */
     private var labAudio: LabAudioRecorder? = null
     private val segmentStarts = mutableListOf<Long>()
+    /** Stop was pressed; the running (or about-to-start) segment ends once it's long enough to keep. */
+    private var segmentStopRequested = false
+    /** Between two segments: the old one is finalised and the next lens is being bound. */
+    private var segmentGap = false
+    @Volatile private var segmentRecordedNs = 0L
+
+    /** Stops the running segment once it has at least MIN_SEGMENT_NS of video (or after 2.5 s regardless). */
+    private suspend fun awaitSegmentLongEnough() {
+        val started = SystemClock.elapsedRealtime()
+        while (segmentRecordedNs < MIN_SEGMENT_NS && SystemClock.elapsedRealtime() - started < 2500) delay(30)
+    }
 
     private fun startSegmentedRecording() {
-        if (videoCapture == null) return
+        if (videoCapture == null || segmentRecording) return   // the last one is still finishing its tail
+        segmentStopRequested = false
+        segmentGap = false
         horizonLock.targetRotation = targetRotation
         segmentFiles.forEach { it.delete() }
         segmentFiles.clear()
@@ -1764,6 +1799,8 @@ class CameraController(private val activity: ComponentActivity) {
         val withAudio = if (labAudio == null && micEnabled && hasMic) pending.withAudioEnabled() else pending
         val slot = segmentStarts.size
         segmentStarts += 0L
+        segmentRecordedNs = 0L
+        segmentGap = false
         recording = withAudio.start(mainExecutor) { event ->
             if (event is VideoRecordEvent.Start) {
                 activity.lifecycleScope.launch { delay(CUT_BLUR_HOLD_MS); processor.cutBlur = 0f }
@@ -1771,28 +1808,34 @@ class CameraController(private val activity: ComponentActivity) {
             // When this segment started, on the System.nanoTime clock: "now minus what's been recorded so far".
             // Event delivery can only make that later, so the earliest estimate is the most accurate.
             val recorded = event.recordingStats.recordedDurationNanos
+            if (event !is VideoRecordEvent.Finalize) segmentRecordedNs = recorded
             if (recorded > 0) {
                 val estimate = System.nanoTime() - recorded
                 if (segmentStarts[slot] == 0L || estimate < segmentStarts[slot]) segmentStarts[slot] = estimate
             }
             if (event !is VideoRecordEvent.Finalize) return@start
             recording = null
-            if (segmentHopPending && isRecording) continueAfterSegment() else finishSegmentedRecording()
+            if (segmentHopPending && !segmentStopRequested) continueAfterSegment() else finishSegmentedRecording()
         }
+        // Stop was pressed while switching lens: the new lens still gets its short piece, as seen on screen.
+        if (segmentStopRequested) activity.lifecycleScope.launch { awaitSegmentLongEnough(); recording?.stop() }
     }
 
     /** Zoom crossed a lens while recording: end this segment; the switch happens when it's finalised. */
     private fun hopBetweenSegments(next: SeparateLens?) {
         if (segmentHopPending || recording == null) return
         lensHopInProgress = true
-        freezeZoom = zoomUi.zoom
-        freezeFrame = previewView.bitmap
         holdZoomForHop(next)
         segmentHopTarget = next
         segmentHopPending = true
         // A quick full-frame blur into the cut (and out of it once the next segment starts).
-        processor.cutBlur = 1f
         activity.lifecycleScope.launch {
+            // A segment cut too early (just after Record, or just after the last switch) can come out empty.
+            awaitSegmentLongEnough()
+            if (segmentStopRequested || !segmentRecording) return@launch
+            freezeZoom = zoomUi.zoom
+            freezeFrame = previewView.bitmap
+            processor.cutBlur = 1f
             delay(CUT_BLUR_IN_MS)
             recording?.stop()
         }
@@ -1800,20 +1843,19 @@ class CameraController(private val activity: ComponentActivity) {
 
     private fun continueAfterSegment() {
         segmentHopPending = false
+        segmentGap = true
         activeLens = segmentHopTarget
         segmentSwitch = true
         try { bind(keepZoom = true) } finally { segmentSwitch = false }
         recordingLenses += "camera " + (activeLens?.id ?: "main")
         activity.lifecycleScope.launch {
-            val startFrames = processor.previewFrames
-            val started = SystemClock.elapsedRealtime()
-            while (processor.previewFrames < startFrames + 2 && SystemClock.elapsedRealtime() - started < 1500) delay(16)
+            awaitNewLensAtZoom()
             lensHopInProgress = false
             lastHardwareZoom = -1f
             onZoomFrame(zoomUi.zoom, 0f)
             freezeFrame = null
             heldZoomTarget?.let { target -> heldZoomTarget = null; zoomAnimator.animateTo(target) }
-            if (isRecording) startSegment() else finishSegmentedRecording()
+            if (segmentRecording) startSegment() else finishSegmentedRecording()
         }
     }
 
@@ -1821,9 +1863,14 @@ class CameraController(private val activity: ComponentActivity) {
         lastRecordingLenses = synchronized(recordingLenses) { recordingLenses.joinToString(" → ") }
         isRecording = false
         buzz(20)
-        // Finishing happens when the last segment is finalised (or right away if none is running).
-        if (recording != null) recording?.stop() else if (!segmentHopPending) finishSegmentedRecording()
-        segmentHopPending = false
+        // Finishing happens when the last segment is finalised. A segment that has only just started (right after
+        // Record or a lens switch) records up to a second more first, so nothing seen on screen is lost.
+        segmentStopRequested = true
+        when {
+            recording != null -> activity.lifecycleScope.launch { awaitSegmentLongEnough(); recording?.stop() }
+            segmentGap -> Unit   // continueAfterSegment starts the next segment, which then stops itself
+            !segmentHopPending -> finishSegmentedRecording()
+        }
     }
 
     /** Joins the segments into one video in the gallery (or saves them separately if they can't be joined). */
@@ -1833,7 +1880,7 @@ class CameraController(private val activity: ComponentActivity) {
         segmentRecording = false
         isRecording = false
         processor.watermarkText = null
-        if (lensHopInProgress && freezeFrame != null) {
+        if (lensHopInProgress) {
             // Stopped in the middle of a lens switch: stay on the current lens and release the held picture.
             lensHopInProgress = false
             freezeFrame = null

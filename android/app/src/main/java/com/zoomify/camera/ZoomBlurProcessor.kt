@@ -523,7 +523,7 @@ class ZoomBlurProcessor : SurfaceProcessor {
      * frame just drawn and refracted/blurred in the pill, like the zoom slider's glass.
      */
     @Volatile var watermarkText: String? = null
-    /** 0 = upright (portrait recording); 1 / -1 = recording held landscape (pill along the right / left edge). */
+    /** How far the video buffer is turned from the picture as played back: 0, 1 = 90°, 2 = 180°, -1 = 270°. */
     @Volatile var watermarkRotation = 0
     /** Lab: 1 = blur the whole frame (the lens-switch cut in a recording), 0 = clear. Eased in drawFrame. */
     @Volatile var cutBlur = 0f
@@ -539,10 +539,12 @@ class ZoomBlurProcessor : SurfaceProcessor {
         val text = watermarkText ?: return
         if (!target.isVideo || glassProgram == 0) return
         val scale = minOf(target.width, target.height) / 1080f
-        val key = "$text|${(scale * 100).toInt()}"
+        // A portrait picture is narrow, so there the pill is made taller (rounder) instead of long and flat.
+        val portrait = (watermarkRotation == 1 || watermarkRotation == -1) == (target.width > target.height)
+        val key = "$text|${(scale * 100).toInt()}|$portrait"
         if (key != pillTextKey) {
             // Text rendered once with Android's text engine, uploaded as a texture (white on transparent).
-            val font = 33f * scale
+            val font = (if (portrait) 36f else 33f) * scale
             val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
                 color = android.graphics.Color.argb(235, 255, 255, 255)   // a touch of transparency
                 textSize = font
@@ -551,7 +553,7 @@ class ZoomBlurProcessor : SurfaceProcessor {
                 letterSpacing = 0.06f
                 setShadowLayer(7f * scale, 0f, 1.5f * scale, android.graphics.Color.argb(140, 0, 0, 0))
             }
-            val h = (font * 2.6f).toInt().coerceAtLeast(8)
+            val h = (font * (if (portrait) 3.4f else 2.6f)).toInt().coerceAtLeast(8)
             val w = (paint.measureText(text) + h * 1.3f).toInt().coerceAtMost(maxOf(target.width, target.height) - 8)
             val bitmap = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
             val canvas = android.graphics.Canvas(bitmap)
