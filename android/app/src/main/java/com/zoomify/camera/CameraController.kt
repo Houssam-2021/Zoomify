@@ -151,6 +151,8 @@ class CameraController(private val activity: ComponentActivity) {
     var freezeZoom by mutableFloatStateOf(1f); private set
     /** Lab: burn the glass info pill (phone · resolution · fps · MegaCam) into recordings. */
     var watermarkOn by mutableStateOf(false); private set
+    /** Lab: horizon lock in PHOTO and LIVE (level viewfinder; the photo is rotated level and cropped to match). */
+    var photoHorizonLock by mutableStateOf(false); private set
     var toast by mutableStateOf<String?>(null)
     var cameraStatus by mutableStateOf("READY"); private set
     var sourceInfo by mutableStateOf("LIVE SOURCE"); private set
@@ -265,6 +267,7 @@ class CameraController(private val activity: ComponentActivity) {
         timerSeconds = s.timerSeconds
         gridOn = s.gridOn
         watermarkOn = s.watermark
+        photoHorizonLock = s.photoHorizon
     }
 
     /** Saves every user choice (called on each change and when the app goes to the background). */
@@ -277,7 +280,7 @@ class CameraController(private val activity: ComponentActivity) {
             photoPipeline = photoPipeline, photoFormat = photoFormat, previewPerformance = previewPerformance,
             sharpening = sharpening, hardwareAssist = hardwareAssist, mirrorFront = mirrorFront,
             micEnabled = micEnabled, blurStrength = blurStrength, smoothness = smoothness,
-            timerSeconds = timerSeconds, gridOn = gridOn, watermark = watermarkOn,
+            timerSeconds = timerSeconds, gridOn = gridOn, watermark = watermarkOn, photoHorizon = photoHorizonLock,
         )
     )
     private val vibrator: Vibrator? = activity.getSystemService(Vibrator::class.java)
@@ -537,7 +540,8 @@ class CameraController(private val activity: ComponentActivity) {
         val hdr = isVideo && videoProfile == VideoProfile.HDR && hdrSupported
         val log = isVideo && videoProfile == VideoProfile.LOG
         val hardwareLog = log && logHardware
-        val horizon = isVideo && stabilization == Stabilization.HORIZON_LOCK && !hdr && horizonLock.available
+        val horizon = if (isVideo) stabilization == Stabilization.HORIZON_LOCK && !hdr && horizonLock.available
+        else BuildConfig.LAB && photoHorizonLock && horizonLock.available
         // Effects need the 8-bit GL path; emulated Log and Horizon lock need it for the recording too.
         effectivePath = when {
             !isVideo -> VideoPath.CINEMATIC
@@ -634,6 +638,18 @@ class CameraController(private val activity: ComponentActivity) {
                     stillExtender.setCaptureRequestOption(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY)
                 Sharpening.CAMERA -> Unit
             }
+            if (BuildConfig.LAB) {
+                // The camera's best still noise reduction and colour fringing correction, where offered.
+                c2.getCameraCharacteristic(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
+                    ?.takeIf { CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY in it }?.let {
+                        stillExtender.setCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY)
+                    }
+                c2.getCameraCharacteristic(CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES)
+                    ?.takeIf { CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY in it }?.let {
+                        stillExtender.setCaptureRequestOption(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
+                            CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)
+                    }
+            }
             val capture = captureBuilder.build()
             imageCapture = capture
             useCases += capture
@@ -710,6 +726,8 @@ class CameraController(private val activity: ComponentActivity) {
         if (!effectActive) digitalZoomAllowed = false
         updateGrades(horizon)
         horizonActive = horizon && effectActive
+        // Photos crop only as much as the tilt needs (video keeps the fixed full-rotation crop).
+        processor.horizonCropDynamic = horizonActive && !isVideo
         pendingRotation = -1
         if (horizonActive && gyroMode) {
             horizonLock.stop()
@@ -1238,6 +1256,13 @@ class CameraController(private val activity: ComponentActivity) {
         saveSettings()
     }
 
+    fun togglePhotoHorizonLock() {
+        photoHorizonLock = !photoHorizonLock
+        saveSettings()
+        if (!isRecording) bind(keepZoom = true)
+        toast = if (photoHorizonLock) "Horizon lock on for photos" else "Horizon lock off for photos"
+    }
+
     fun toggleWatermark() {
         watermarkOn = !watermarkOn
         saveSettings()
@@ -1536,6 +1561,11 @@ class CameraController(private val activity: ComponentActivity) {
         }
         val lut = if (lutTarget == LutTarget.ALL) lutId?.let { LutLibrary.load(activity, it) } else null
         val look = if (photoPipeline == PhotoPipeline.PROCESSED) colorLook else ColorLook.NEUTRAL
+        // Horizon lock (Lab, photo/live): the counter-rotation the viewfinder shows right now.
+        val level = if (horizonActive && mode != CaptureMode.VIDEO) {
+            horizonLock.angleAt(SystemClock.elapsedRealtimeNanos()) *
+                (if (lensFacing == CameraSelector.LENS_FACING_FRONT) -1f else 1f)
+        } else 0f
 
         fun saved(callback: (ImageCapture.OutputFileResults) -> Unit) = object : ImageCapture.OnImageSavedCallback {
             override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) = callback(outputFileResults)
@@ -1555,13 +1585,14 @@ class CameraController(private val activity: ComponentActivity) {
                 val raw = MediaStoreHelper.imageOutputOptions(activity, name, "image/x-adobe-dng", metadata)
                 capture.takePicture(raw, ioExecutor, saved { finishCapture(it.savedUri, "Saved RAW 16-bit DNG") })
             }
-            PhotoFormat.JPEG -> if (digital > 1.01f || look != ColorLook.NEUTRAL || lut != null) {
+            PhotoFormat.JPEG -> if (digital > 1.01f || look != ColorLook.NEUTRAL || lut != null || level != 0f) {
                 // Full-resolution camera JPEG, then Velora's colour + digital zoom on the CPU at full resolution.
                 val file = File(activity.cacheDir, "$name.jpg")
                 val options = ImageCapture.OutputFileOptions.Builder(file).setMetadata(metadata).build()
                 capture.takePicture(options, ioExecutor, saved {
                     val result = try {
-                        MediaStoreHelper.saveProcessedJpeg(activity, file, digital, look, lut, name)
+                        MediaStoreHelper.saveProcessedJpeg(activity, file, digital, look, lut, name,
+                            levelRadians = level, cleanColourNoise = BuildConfig.LAB, keepCropResolution = BuildConfig.LAB)
                     } catch (e: Throwable) {
                         null
                     }

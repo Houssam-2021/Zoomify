@@ -298,6 +298,9 @@ private fun TopBar(controller: CameraController, onSettings: () -> Unit) {
             if (BuildConfig.LAB && controller.mode == CaptureMode.VIDEO) {
                 IconButton(LineIcon.PILL, active = controller.watermarkOn) { controller.toggleWatermark() }
             }
+            if (BuildConfig.LAB && controller.mode != CaptureMode.VIDEO) {
+                IconButton(LineIcon.LEVEL, active = controller.photoHorizonLock) { controller.togglePhotoHorizonLock() }
+            }
             IconButton(LineIcon.TORCH, active = controller.torchOn) { controller.toggleTorch() }
             IconButton(LineIcon.SETTINGS, active = false, onClick = onSettings)
         }

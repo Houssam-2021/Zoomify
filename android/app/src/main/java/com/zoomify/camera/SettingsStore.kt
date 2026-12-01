@@ -33,6 +33,7 @@ data class SavedSettings(
     val timerSeconds: Int = 0,
     val gridOn: Boolean = false,
     val watermark: Boolean = false,
+    val photoHorizon: Boolean = false,
 ) {
     fun toMap(): Map<String, String> = buildMap {
         put("mode", mode.name)
@@ -60,6 +61,7 @@ data class SavedSettings(
         put("timerSeconds", timerSeconds.toString())
         put("gridOn", gridOn.toString())
         put("watermark", watermark.toString())
+        put("photoHorizon", photoHorizon.toString())
     }
 
     companion object {
@@ -93,6 +95,7 @@ data class SavedSettings(
                 timerSeconds = m["timerSeconds"]?.toIntOrNull()?.takeIf { it in setOf(0, 3, 10) } ?: d.timerSeconds,
                 gridOn = bool("gridOn", d.gridOn),
                 watermark = bool("watermark", d.watermark),
+                photoHorizon = bool("photoHorizon", d.photoHorizon),
             )
         }
 

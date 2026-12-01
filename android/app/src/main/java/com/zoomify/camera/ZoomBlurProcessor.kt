@@ -102,6 +102,8 @@ class ZoomBlurProcessor : SurfaceProcessor {
      */
     @Volatile var horizonSource: ((Long) -> Float)? = null
     @Volatile var horizonCrop = 1f
+    /** Horizon lock for photos: crop per frame just enough for the current tilt (video uses the fixed crop). */
+    @Volatile var horizonCropDynamic = false
     @Volatile var frontCamera = false
     /** Experimental 3-axis gyro stabiliser (opt-in). When it returns a warp, it also levels the horizon. */
     @Volatile var stabilizer: GyroStabilizer? = null
@@ -392,6 +394,7 @@ class ZoomBlurProcessor : SurfaceProcessor {
         val seed = (frameCount % 64) * 0.618034f
         val digital = if (wanted > 0f && applied != null && applied > 0f) maxOf(1f, wanted / applied) else digitalZoom
         val horizon = horizonSource?.invoke(timestamp) ?: 0f
+        if (horizonCropDynamic) horizonCrop = HorizonMath.cropFor(horizon.toDouble(), 16.0 / 9.0).toFloat()
         val texDet = det2(textureMatrix)
         val warp = stabilizerWarp(timestamp, digital)
 

@@ -401,6 +401,9 @@ object MediaStoreHelper {
         false
     }
 
+    private fun bitmapWidthForLabel(w: Int, h: Int, cw: Int, ch: Int, keepCrop: Boolean) =
+        if (keepCrop) "${cw}×${ch}" else "full res ${w}×${h}"
+
     /** Copies a finished MP4 into DCIM/MegaCam. */
     fun copyVideoToGallery(context: Context, file: File, name: String): Uri? {
         val resolver = context.contentResolver
@@ -439,6 +442,7 @@ object MediaStoreHelper {
      */
     fun saveProcessedJpeg(
         context: Context, source: File, zoom: Float, look: ColorLook, lut: Lut?, name: String,
+        levelRadians: Float = 0f, cleanColourNoise: Boolean = false, keepCropResolution: Boolean = false,
     ): Pair<Uri, String>? {
         val options = BitmapFactory.Options().apply { inMutable = true }
         @Suppress("DEPRECATION")
@@ -452,7 +456,8 @@ object MediaStoreHelper {
         val region = decoder.decodeRegion(Rect(left, top, left + cropWidth, top + cropHeight), options)
         decoder.recycle()
         var bitmap = region
-        if (cropWidth != width || cropHeight != height) {
+        // Lab: a digital-zoom crop is kept at its real resolution; enlarging it only makes the grain bigger.
+        if (!keepCropResolution && (cropWidth != width || cropHeight != height)) {
             bitmap = Bitmap.createScaledBitmap(region, width, height, true)
             if (bitmap !== region) region.recycle()
         }
@@ -460,6 +465,22 @@ object MediaStoreHelper {
             val copy = bitmap.copy(Bitmap.Config.ARGB_8888, true)
             bitmap.recycle()
             bitmap = copy
+        }
+        if (cleanColourNoise) ChromaDenoise.apply(bitmap)   // before the look, which would amplify it
+        if (levelRadians != 0f) {
+            // Horizon lock for photos: rotate the picture level, cropped just enough to hide the corners.
+            val w = bitmap.width
+            val h = bitmap.height
+            val crop = HorizonMath.cropFor(levelRadians.toDouble(), w.toDouble() / h).toFloat()
+            val level = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            android.graphics.Canvas(level).apply {
+                translate(w / 2f, h / 2f)
+                rotate(-Math.toDegrees(levelRadians.toDouble()).toFloat())
+                scale(crop, crop)
+                drawBitmap(bitmap, -w / 2f, -h / 2f, android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG))
+            }
+            bitmap.recycle()
+            bitmap = level
         }
         ColorLookProcessor.apply(bitmap, look, lut)
 
@@ -481,7 +502,7 @@ object MediaStoreHelper {
         values.put(MediaStore.MediaColumns.IS_PENDING, 0)
         resolver.update(uri, values, null, null)
         temp.delete()
-        return uri to "full res $width×$height"
+        return uri to bitmapWidthForLabel(width, height, cropWidth, cropHeight, keepCropResolution)
     }
 
     private fun copyExif(from: File, to: File) {
