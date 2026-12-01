@@ -541,6 +541,7 @@ class ZoomBlurProcessor : SurfaceProcessor {
                 textSize = font
                 typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
                 letterSpacing = 0.03f
+                setShadowLayer(6f * scale, 0f, 1.5f * scale, android.graphics.Color.argb(150, 0, 0, 0))
             }
             val h = (font * 2.1f).toInt().coerceAtLeast(8)
             val w = (paint.measureText(text) + h * 1.2f).toInt().coerceAtMost(target.width - 8)
@@ -559,18 +560,27 @@ class ZoomBlurProcessor : SurfaceProcessor {
         }
         val x = (target.width - pillWidth) / 2
         val y = (pillHeight * 0.9f + 24f * scale).toInt()
+        // The glass bends light from just outside its rim, so the copy behind it includes a margin.
+        val pad = (pillHeight * 0.6f).toInt()
+        val bw = pillWidth + 2 * pad
+        val bh = pillHeight + 2 * pad
         if (behindTexture == 0) {
             val ids = IntArray(1); GLES20.glGenTextures(1, ids, 0); behindTexture = ids[0]
         }
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, behindTexture)
-        if (behindWidth != pillWidth || behindHeight != pillHeight) {
-            GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, pillWidth, pillHeight, 0,
+        if (behindWidth != bw || behindHeight != bh) {
+            GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, bw, bh, 0,
                 GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
             setTextureParameters(GLES20.GL_TEXTURE_2D)
-            behindWidth = pillWidth; behindHeight = pillHeight
+            behindWidth = bw; behindHeight = bh
         }
-        GLES20.glCopyTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, x, y, pillWidth, pillHeight)
+        // Parts of the margin outside the frame simply keep their last contents (clamped in the shader).
+        val sx = maxOf(0, x - pad); val sy = maxOf(0, y - pad)
+        val ex = minOf(target.width, x + pillWidth + pad); val ey = minOf(target.height, y + pillHeight + pad)
+        if (ex > sx && ey > sy) {
+            GLES20.glCopyTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, sx - (x - pad), sy - (y - pad), sx, sy, ex - sx, ey - sy)
+        }
         GLES20.glViewport(x, y, pillWidth, pillHeight)
         GLES20.glEnable(GLES20.GL_BLEND)
         GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
@@ -580,6 +590,8 @@ class ZoomBlurProcessor : SurfaceProcessor {
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pillTextTexture)
         GLES20.glUniform1i(uniform(glassProgram, "uText"), 1)
         GLES20.glUniform2f(uniform(glassProgram, "uSize"), pillWidth.toFloat(), pillHeight.toFloat())
+        GLES20.glUniform1f(uniform(glassProgram, "uPad"), pad.toFloat())
+        GLES20.glUniform1f(uniform(glassProgram, "uScale"), scale)
         drawQuad(glassProgram)
         GLES20.glDisable(GLES20.GL_BLEND)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
@@ -718,41 +730,60 @@ void main() {
 }
 """
 
-        /** Liquid-glass pill: refracted, blurred copy of what's behind it, a light rim and the text on top. */
+        /**
+         * The info pill, with the same liquid glass as the zoom bar's lens (LiquidGlass.kt, glassLens): the centre
+         * slightly magnified, the rim bent outward like a thick lens, colours split a little at the edge, a rim
+         * light from the top left, then the text (premultiplied, with its soft shadow) on top. Pixel units; GL's
+         * y axis points up, so the light comes from (-0.55, +0.85) here.
+         */
         const val GLASS_PILL_SHADER = """
 precision mediump float;
 varying vec2 vUv;
-uniform sampler2D uBehind;
+uniform sampler2D uBehind;     // the frame behind the pill, with uPad pixels of margin on every side
 uniform sampler2D uText;
-uniform vec2 uSize;
-float sdPill(vec2 p, vec2 b) {
-    float r = b.y;
+uniform vec2 uSize;            // pill size, px
+uniform float uPad;
+uniform float uScale;          // output size / 1080, for the rim width
+float sdRound(vec2 p, vec2 b, float r) {
     vec2 q = abs(p) - b + vec2(r);
-    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+    return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+float pillDist(vec2 p) {
+    vec2 h = uSize * 0.5 - vec2(1.0);
+    return sdRound(p - uSize * 0.5, h, h.y);
+}
+vec2 pillNormal(vec2 p) {
+    vec2 e = vec2(1.0, 0.0);
+    return normalize(vec2(pillDist(p + e.xy) - pillDist(p - e.xy), pillDist(p + e.yx) - pillDist(p - e.yx)) + 1e-4);
+}
+vec3 behind(vec2 p) {
+    vec2 big = uSize + vec2(2.0 * uPad);
+    return texture2D(uBehind, clamp((p + vec2(uPad)) / big, 0.0, 1.0)).rgb;
+}
+vec3 rimLight(float d, vec2 n, float strength) {
+    float rim = 1.0 - smoothstep(0.0, 3.0 * uScale, abs(d + 1.5 * uScale));
+    float light = clamp(dot(n, normalize(vec2(-0.55, 0.85))), 0.0, 1.0);
+    float back = clamp(dot(n, normalize(vec2(0.55, -0.85))), 0.0, 1.0);
+    return vec3(rim * strength * (0.22 + 0.6 * light + 0.25 * back));
 }
 void main() {
     vec2 p = vUv * uSize;
-    vec2 c = uSize * 0.5;
-    float d = sdPill(p - c, c - vec2(1.0));
+    float d = pillDist(p);
     if (d > 1.0) discard;
-    float inner = clamp(-d / (uSize.y * 0.5), 0.0, 1.0);
-    vec2 n = normalize(p - c + vec2(0.0001));
-    float bend = (1.0 - inner) * (1.0 - inner);
-    vec2 uv = vUv - n * bend * vec2(uSize.y / uSize.x, 1.0) * 0.16;
-    vec2 px = 1.0 / uSize;
-    vec3 col = vec3(0.0);
-    for (int i = -2; i <= 2; i++) {
-        for (int j = -1; j <= 1; j++) {
-            col += texture2D(uBehind, clamp(uv + vec2(float(i), float(j)) * 3.0 * px, 0.0, 1.0)).rgb;
-        }
-    }
-    col /= 15.0;
-    col = mix(col, vec3(0.06), 0.32);
-    float rim = 1.0 - smoothstep(0.0, 0.12, inner);
-    col += rim * (0.22 + 0.18 * n.y);
-    float t = texture2D(uText, vec2(vUv.x, 1.0 - vUv.y)).a;
-    col = mix(col, vec3(1.0), t);
-    gl_FragColor = vec4(col, clamp(0.5 - d, 0.0, 1.0));
+    vec2 c = uSize * 0.5;
+    float r = uSize.y * 0.5;
+    float inside = clamp(-d / (r * 0.95), 0.0, 1.0);
+    float k = (1.0 - inside) * (1.0 - inside);
+    vec2 n = pillNormal(p);
+    vec2 q = c + (p - c) / 1.12 + n * k * r * 0.55;
+    float ca = k * 2.0 * uScale;
+    vec3 col = vec3(behind(q - n * ca).r, behind(q).g, behind(q + n * ca).b);
+    col = mix(col, vec3(1.0), 0.07);
+    col += rimLight(d, n, 1.0);
+    col += vec3(k * 0.05);
+    vec4 t = texture2D(uText, vec2(vUv.x, 1.0 - vUv.y));   // premultiplied: white text + dark shadow
+    col = col * (1.0 - t.a) + t.rgb;
+    gl_FragColor = vec4(col, 1.0 - smoothstep(-1.0, 1.0, d));
 }
 """
 
