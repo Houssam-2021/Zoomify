@@ -750,6 +750,25 @@ class CameraController(private val activity: ComponentActivity) {
         val generation = ++bindGeneration
         if (isVideo && activeFps == 60) verify60(generation)
         if (mode == CaptureMode.LIVE) startLiveBuffer()
+        maybeShowLensCutNotice()
+    }
+
+    /**
+     * Lab, phones with a separate ultra-wide (Galaxy A36): the first time VIDEO mode opens, explain that a lens
+     * switch while recording joins two pieces, so the sound and the picture skip a moment at each switch.
+     */
+    var lensCutNotice by mutableStateOf(false); private set
+    private val noticePrefs by lazy { activity.getSharedPreferences("zoomify_notices", android.content.Context.MODE_PRIVATE) }
+
+    private fun maybeShowLensCutNotice() {
+        if (!BuildConfig.SMOOTH_LENS_HOP || mode != CaptureMode.VIDEO || separateLenses.isEmpty()) return
+        if (noticePrefs.getBoolean("lens_cut_notice_seen", false)) return
+        lensCutNotice = true
+    }
+
+    fun dismissLensCutNotice() {
+        lensCutNotice = false
+        noticePrefs.edit().putBoolean("lens_cut_notice_seen", true).apply()
     }
 
     /** Confirms the camera really delivers ~60 distinct frames per second; otherwise falls back to 30 and says so. */

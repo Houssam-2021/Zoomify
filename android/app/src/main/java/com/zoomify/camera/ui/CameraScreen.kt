@@ -106,6 +106,24 @@ fun CameraScreen(controller: CameraController) {
         }
         ToastHost(controller)
     }
+    if (controller.lensCutNotice) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = controller::dismissLensCutNotice,
+            confirmButton = {
+                androidx.compose.material3.TextButton(onClick = controller::dismissLensCutNotice) { Text("Got it") }
+            },
+            title = { Text("Switching lens while recording") },
+            text = {
+                Text(
+                    "This phone can't run its ultra-wide and main cameras at the same time, so MegaCam records each " +
+                        "lens as a separate piece and joins them when you stop.\n\n" +
+                        "At every lens switch the video and the sound cut for a short moment (usually under a " +
+                        "second), so that moment is missing from the video.\n\n" +
+                        "If you need uninterrupted video and sound, pick your lens before you press record."
+                )
+            },
+        )
+    }
     if (settingsOpen) SettingsSheet(controller) { settingsOpen = false }
     if (galleryOpen) GallerySheet(controller) { galleryOpen = false }
 }
