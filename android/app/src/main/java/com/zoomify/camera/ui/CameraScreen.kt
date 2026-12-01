@@ -41,6 +41,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -450,8 +451,44 @@ private fun ToastHost(controller: CameraController) {
 
 // region Bottom
 
+/** Lab: one-tap looks. "Natural" clears the LUT; the others are MegaCam's built-in creative LUTs. */
+@Composable
+private fun LutStrip(controller: CameraController) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val titles = remember {
+        com.zoomify.camera.LutLibrary.creativeIds.associateWith { id ->
+            com.zoomify.camera.LutLibrary.load(context, id)?.title ?: id
+        }
+    }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .horizontalScroll(androidx.compose.foundation.rememberScrollState())
+            .padding(top = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        val entries = listOf<String?>(null) + com.zoomify.camera.LutLibrary.creativeIds
+        for (id in entries) {
+            val selected = controller.lutId == id
+            Text(
+                if (id == null) "Natural" else titles[id] ?: id,
+                color = if (selected) Color.Black else Color.White,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(if (selected) Accent else Color.Black.copy(alpha = 0.38f))
+                    .border(1.dp, Color.White.copy(alpha = if (selected) 0f else 0.18f), RoundedCornerShape(50))
+                    .clickable { controller.chooseLut(id) }
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+            )
+        }
+    }
+}
+
 @Composable
 private fun BottomUi(controller: CameraController, compact: Boolean, glass: LiquidGlass, onGallery: () -> Unit) {
+    var lutStrip by remember { mutableStateOf(false) }
     Column(
         Modifier
             .fillMaxWidth()
@@ -459,6 +496,7 @@ private fun BottomUi(controller: CameraController, compact: Boolean, glass: Liqu
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         ZoomBlock(controller.zoomUi, compact, glass, onZoom = controller::setZoom, onPreset = controller::selectPreset)
+        if (BuildConfig.LAB && lutStrip) LutStrip(controller)
         Row(
             Modifier.padding(top = if (compact) 4.dp else 8.dp, bottom = if (compact) 12.dp else 22.dp),
             horizontalArrangement = Arrangement.spacedBy(35.dp),
@@ -473,6 +511,19 @@ private fun BottomUi(controller: CameraController, compact: Boolean, glass: Liqu
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier
                         .clickable { controller.switchMode(item) }
+                        .padding(horizontal = 5.dp, vertical = 7.dp),
+                )
+            }
+            if (BuildConfig.LAB) {
+                // LUTS: not a capture mode; opens a strip of looks above the modes (Lab).
+                Text(
+                    "LUTS",
+                    color = if (lutStrip || controller.lutId != null) Accent else Color.White.copy(alpha = 0.55f),
+                    fontSize = 12.sp,
+                    letterSpacing = 2.3.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .clickable { lutStrip = !lutStrip }
                         .padding(horizontal = 5.dp, vertical = 7.dp),
                 )
             }

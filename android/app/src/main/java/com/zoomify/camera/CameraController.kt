@@ -97,6 +97,10 @@ private const val RECORDING_LENS_SWITCH = false
 /** Lab: continuous separate sound across lens switches. Off: the instant cut (sound cut with the picture) was preferred. */
 private const val UNCUT_SOUND = false
 
+/** Lab: the blur into and out of a lens-switch cut while recording. */
+private const val CUT_BLUR_IN_MS = 120L
+private const val CUT_BLUR_HOLD_MS = 90L
+
 /** Live Photo (Lab): seconds of video kept before and after the shot, and the longest idle buffer. */
 private const val LIVE_BEFORE_MS = 1500L
 private const val LIVE_AFTER_MS = 1500L
@@ -1011,6 +1015,7 @@ class CameraController(private val activity: ComponentActivity) {
     // region Zoom
 
     private fun onZoomFrame(zoom: Float, velocity: Float) {
+        if (BuildConfig.LAB) zoomDetents(zoom)
         zoomUi.zoom = zoom
         zoomUi.target = zoomAnimator.targetZoom
         maybeHopLens()
@@ -1237,6 +1242,13 @@ class CameraController(private val activity: ComponentActivity) {
         watermarkOn = !watermarkOn
         saveSettings()
         toast = if (watermarkOn) "Info pill on · shown in videos" else "Info pill off"
+    }
+
+    /** Where the pill goes: upright for a portrait recording, along a side edge when the phone is held landscape. */
+    private fun watermarkRotationNow(): Int = when (targetRotation) {
+        Surface.ROTATION_90 -> 1
+        Surface.ROTATION_270 -> -1
+        else -> 0
     }
 
     /** The pill's text for this recording: phone name, the resolution really recorded, frame rate, MegaCam. */
@@ -1476,6 +1488,18 @@ class CameraController(private val activity: ComponentActivity) {
         }
     }
 
+    /** Lab: a light haptic tick as the zoom passes each preset (0.6x, 1x, 2x, 5x…), like detents on a lens ring. */
+    private var detentZoom = 0f
+    private fun zoomDetents(zoom: Float) {
+        val previous = detentZoom
+        detentZoom = zoom
+        if (previous <= 0f) return
+        val lo = min(previous, zoom); val hi = max(previous, zoom)
+        if (zoomUi.presets.any { it > lo && it <= hi }) {
+            try { vibrator?.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK)) } catch (e: Exception) { }
+        }
+    }
+
     private fun buzz(ms: Long) {
         try {
             vibrator?.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
@@ -1585,6 +1609,7 @@ class CameraController(private val activity: ComponentActivity) {
         lensLockNoticeShown = false
         recordingLenses.clear()
         recordingLenses += "camera " + (activeLens?.id ?: "main")
+        processor.watermarkRotation = watermarkRotationNow()
         processor.watermarkText = watermarkTextNow()
         isRecording = true
         recordingStartedAt = SystemClock.elapsedRealtime()
@@ -1666,6 +1691,7 @@ class CameraController(private val activity: ComponentActivity) {
         recordingStartedAt = SystemClock.elapsedRealtime()
         buzz(25)
         toast = "Lab recording · lens switching on"
+        processor.watermarkRotation = watermarkRotationNow()
         processor.watermarkText = watermarkTextNow()
         segmentStarts.clear()
         val hasMic = ContextCompat.checkSelfPermission(activity, Manifest.permission.RECORD_AUDIO) ==
@@ -1688,6 +1714,9 @@ class CameraController(private val activity: ComponentActivity) {
         val slot = segmentStarts.size
         segmentStarts += 0L
         recording = withAudio.start(mainExecutor) { event ->
+            if (event is VideoRecordEvent.Start) {
+                activity.lifecycleScope.launch { delay(CUT_BLUR_HOLD_MS); processor.cutBlur = 0f }
+            }
             // When this segment started, on the System.nanoTime clock: "now minus what's been recorded so far".
             // Event delivery can only make that later, so the earliest estimate is the most accurate.
             val recorded = event.recordingStats.recordedDurationNanos
@@ -1710,7 +1739,12 @@ class CameraController(private val activity: ComponentActivity) {
         holdZoomForHop(next)
         segmentHopTarget = next
         segmentHopPending = true
-        recording?.stop()
+        // A quick full-frame blur into the cut (and out of it once the next segment starts).
+        processor.cutBlur = 1f
+        activity.lifecycleScope.launch {
+            delay(CUT_BLUR_IN_MS)
+            recording?.stop()
+        }
     }
 
     private fun continueAfterSegment() {
@@ -1743,6 +1777,7 @@ class CameraController(private val activity: ComponentActivity) {
 
     /** Joins the segments into one video in the gallery (or saves them separately if they can't be joined). */
     private fun finishSegmentedRecording() {
+        processor.cutBlur = 0f
         if (!segmentRecording) return
         segmentRecording = false
         isRecording = false

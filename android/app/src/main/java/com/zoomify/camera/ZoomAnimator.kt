@@ -65,7 +65,8 @@ class ZoomAnimator(private val onUpdate: (zoom: Float, velocityOctavesPerSecond:
         val dt = if (lastFrameNanos == 0L) 1.0 / 120.0
         else ((frameTimeNanos - lastFrameNanos) / 1e9).coerceIn(1.0 / 240.0, 1.0 / 20.0)
         lastFrameNanos = frameTimeNanos
-        val omega = 11.0 + smoothness * 12.0
+        // Lab: a slightly longer, softer glide (with haptic detents at the presets, see CameraController).
+        val omega = (if (BuildConfig.LAB) 9.0 else 11.0) + smoothness * 12.0
 
         // Exact critically damped spring step (stable for any dt).
         val delta = position - target

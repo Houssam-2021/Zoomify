@@ -385,7 +385,7 @@ class ZoomBlurProcessor : SurfaceProcessor {
         val speed = abs(velocity)
         val sinceSwitch = (SystemClock.uptimeMillis() - lensSwitchAt) / 1000f
         val pulse = if (lensSwitchAt > 0L && sinceSwitch in 0f..0.6f) exp(-sinceSwitch / 0.14f) else 0f
-        val targetBlur = min(0.23f, blurStrength * speed * 0.07f) + pulse * 0.03f
+        val targetBlur = maxOf(min(0.23f, blurStrength * speed * 0.07f) + pulse * 0.03f, cutBlur * 0.2f)
         blur += (targetBlur - blur) * (if (targetBlur > blur) 0.7f else 0.4f)
         if (blur < 0.002f) blur = 0f
         frameCount++
@@ -520,6 +520,10 @@ class ZoomBlurProcessor : SurfaceProcessor {
      * frame just drawn and refracted/blurred in the pill, like the zoom slider's glass.
      */
     @Volatile var watermarkText: String? = null
+    /** 0 = upright (portrait recording); 1 / -1 = recording held landscape (pill along the right / left edge). */
+    @Volatile var watermarkRotation = 0
+    /** Lab: 1 = blur the whole frame (the lens-switch cut in a recording), 0 = clear. Eased in drawFrame. */
+    @Volatile var cutBlur = 0f
     private var pillTextTexture = 0
     private var pillTextKey = ""
     private var pillWidth = 0
@@ -535,16 +539,17 @@ class ZoomBlurProcessor : SurfaceProcessor {
         val key = "$text|${(scale * 100).toInt()}"
         if (key != pillTextKey) {
             // Text rendered once with Android's text engine, uploaded as a texture (white on transparent).
-            val font = 30f * scale
+            val font = 33f * scale
             val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-                color = android.graphics.Color.WHITE
+                color = android.graphics.Color.argb(235, 255, 255, 255)   // a touch of transparency
                 textSize = font
-                typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
-                letterSpacing = 0.03f
-                setShadowLayer(6f * scale, 0f, 1.5f * scale, android.graphics.Color.argb(150, 0, 0, 0))
+                typeface = android.graphics.Typeface.create(
+                    android.graphics.Typeface.create("sans-serif", android.graphics.Typeface.NORMAL), 600, false)
+                letterSpacing = 0.06f
+                setShadowLayer(7f * scale, 0f, 1.5f * scale, android.graphics.Color.argb(140, 0, 0, 0))
             }
-            val h = (font * 2.1f).toInt().coerceAtLeast(8)
-            val w = (paint.measureText(text) + h * 1.2f).toInt().coerceAtMost(target.width - 8)
+            val h = (font * 2.6f).toInt().coerceAtLeast(8)
+            val w = (paint.measureText(text) + h * 1.3f).toInt().coerceAtMost(maxOf(target.width, target.height) - 8)
             val bitmap = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
             val canvas = android.graphics.Canvas(bitmap)
             val baseline = h / 2f - (paint.descent() + paint.ascent()) / 2f
@@ -558,12 +563,17 @@ class ZoomBlurProcessor : SurfaceProcessor {
             bitmap.recycle()
             pillWidth = w; pillHeight = h; pillTextKey = key
         }
-        val x = (target.width - pillWidth) / 2
-        val y = (pillHeight * 0.9f + 24f * scale).toInt()
+        val rot = watermarkRotation
+        // On screen the pill is pillWidth x pillHeight; held landscape it lies along a side edge, rotated.
+        val rw = if (rot == 0) pillWidth else pillHeight
+        val rh = if (rot == 0) pillHeight else pillWidth
+        val margin = (pillHeight * 0.9f + 24f * scale).toInt()
+        val x = when (rot) { 1 -> target.width - margin - rw; -1 -> margin; else -> (target.width - rw) / 2 }
+        val y = if (rot == 0) margin else (target.height - rh) / 2
         // The glass bends light from just outside its rim, so the copy behind it includes a margin.
         val pad = (pillHeight * 0.6f).toInt()
-        val bw = pillWidth + 2 * pad
-        val bh = pillHeight + 2 * pad
+        val bw = rw + 2 * pad
+        val bh = rh + 2 * pad
         if (behindTexture == 0) {
             val ids = IntArray(1); GLES20.glGenTextures(1, ids, 0); behindTexture = ids[0]
         }
@@ -575,13 +585,12 @@ class ZoomBlurProcessor : SurfaceProcessor {
             setTextureParameters(GLES20.GL_TEXTURE_2D)
             behindWidth = bw; behindHeight = bh
         }
-        // Parts of the margin outside the frame simply keep their last contents (clamped in the shader).
         val sx = maxOf(0, x - pad); val sy = maxOf(0, y - pad)
-        val ex = minOf(target.width, x + pillWidth + pad); val ey = minOf(target.height, y + pillHeight + pad)
+        val ex = minOf(target.width, x + rw + pad); val ey = minOf(target.height, y + rh + pad)
         if (ex > sx && ey > sy) {
             GLES20.glCopyTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, sx - (x - pad), sy - (y - pad), sx, sy, ex - sx, ey - sy)
         }
-        GLES20.glViewport(x, y, pillWidth, pillHeight)
+        GLES20.glViewport(x, y, rw, rh)
         GLES20.glEnable(GLES20.GL_BLEND)
         GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
         GLES20.glUseProgram(glassProgram)
@@ -592,6 +601,7 @@ class ZoomBlurProcessor : SurfaceProcessor {
         GLES20.glUniform2f(uniform(glassProgram, "uSize"), pillWidth.toFloat(), pillHeight.toFloat())
         GLES20.glUniform1f(uniform(glassProgram, "uPad"), pad.toFloat())
         GLES20.glUniform1f(uniform(glassProgram, "uScale"), scale)
+        GLES20.glUniform1f(uniform(glassProgram, "uRot"), rot.toFloat())
         drawQuad(glassProgram)
         GLES20.glDisable(GLES20.GL_BLEND)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
@@ -741,9 +751,10 @@ precision mediump float;
 varying vec2 vUv;
 uniform sampler2D uBehind;     // the frame behind the pill, with uPad pixels of margin on every side
 uniform sampler2D uText;
-uniform vec2 uSize;            // pill size, px
+uniform vec2 uSize;            // pill size, px, along the text
 uniform float uPad;
-uniform float uScale;          // output size / 1080, for the rim width
+uniform float uScale;          // output size / 1080
+uniform float uRot;            // 0 upright, 1 / -1 rotated (landscape recording)
 float sdRound(vec2 p, vec2 b, float r) {
     vec2 q = abs(p) - b + vec2(r);
     return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
@@ -756,9 +767,20 @@ vec2 pillNormal(vec2 p) {
     vec2 e = vec2(1.0, 0.0);
     return normalize(vec2(pillDist(p + e.xy) - pillDist(p - e.xy), pillDist(p + e.yx) - pillDist(p - e.yx)) + 1e-4);
 }
+// Pill uv (along the text, up) <-> buffer uv, for the rotated (landscape) pill.
+vec2 toBuffer(vec2 u) {
+    if (uRot > 0.5) return vec2(1.0 - u.y, u.x);
+    if (uRot < -0.5) return vec2(u.y, 1.0 - u.x);
+    return u;
+}
+vec2 toPill(vec2 b) {
+    if (uRot > 0.5) return vec2(b.y, 1.0 - b.x);
+    if (uRot < -0.5) return vec2(1.0 - b.y, b.x);
+    return b;
+}
 vec3 behind(vec2 p) {
     vec2 big = uSize + vec2(2.0 * uPad);
-    return texture2D(uBehind, clamp((p + vec2(uPad)) / big, 0.0, 1.0)).rgb;
+    return texture2D(uBehind, clamp(toBuffer((p + vec2(uPad)) / big), 0.0, 1.0)).rgb;
 }
 vec3 rimLight(float d, vec2 n, float strength) {
     float rim = 1.0 - smoothstep(0.0, 3.0 * uScale, abs(d + 1.5 * uScale));
@@ -767,7 +789,8 @@ vec3 rimLight(float d, vec2 n, float strength) {
     return vec3(rim * strength * (0.22 + 0.6 * light + 0.25 * back));
 }
 void main() {
-    vec2 p = vUv * uSize;
+    vec2 pu = toPill(vUv);
+    vec2 p = pu * uSize;
     float d = pillDist(p);
     if (d > 1.0) discard;
     vec2 c = uSize * 0.5;
@@ -775,15 +798,19 @@ void main() {
     float inside = clamp(-d / (r * 0.95), 0.0, 1.0);
     float k = (1.0 - inside) * (1.0 - inside);
     vec2 n = pillNormal(p);
-    vec2 q = c + (p - c) / 1.12 + n * k * r * 0.55;
-    float ca = k * 2.0 * uScale;
-    vec3 col = vec3(behind(q - n * ca).r, behind(q).g, behind(q + n * ca).b);
-    col = mix(col, vec3(1.0), 0.07);
-    col += rimLight(d, n, 1.0);
-    col += vec3(k * 0.05);
-    vec4 t = texture2D(uText, vec2(vUv.x, 1.0 - vUv.y));   // premultiplied: white text + dark shadow
+    // Lens distortion: magnified, barrel-bulged centre and a rim bent strongly outward.
+    vec2 rel = (p - c) / vec2(uSize.x * 0.5, r);
+    float bulge = 1.0 - 0.10 * dot(rel, rel);
+    vec2 q = c + (p - c) * bulge / 1.16 + n * k * r * 0.8;
+    // Chromatic aberration: red and blue pulled apart, strongest at the rim, a little across the whole glass.
+    float ca = (k * 6.0 + 1.0) * uScale;
+    vec3 col = vec3(behind(q - n * ca - vec2(ca * 0.5, 0.0)).r, behind(q).g, behind(q + n * ca + vec2(ca * 0.5, 0.0)).b);
+    col = mix(col, vec3(1.0), 0.06);
+    col += rimLight(d, n, 1.1);
+    col += vec3(k * 0.06);
+    vec4 t = texture2D(uText, vec2(pu.x, 1.0 - pu.y));   // premultiplied: soft white text + shadow
     col = col * (1.0 - t.a) + t.rgb;
-    gl_FragColor = vec4(col, 1.0 - smoothstep(-1.0, 1.0, d));
+    gl_FragColor = vec4(col, (1.0 - smoothstep(-1.0, 1.0, d)) * 0.94);
 }
 """
 
