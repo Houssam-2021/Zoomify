@@ -68,6 +68,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.zoomify.camera.BuildConfig
 import com.zoomify.camera.CameraController
 import com.zoomify.camera.CaptureMode
 import kotlinx.coroutines.delay
@@ -136,15 +137,35 @@ private fun Stage(controller: CameraController, glass: LiquidGlass) {
         ) {
             // Remembered so the frame stays on screen while it fades out.
             val frame = remember { controller.freezeFrame }
+            val frameZoom = remember { controller.freezeZoom }
             frame?.let { bitmap ->
-                Image(
-                    bitmap = bitmap.asImageBitmap(),
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .then(if (Build.VERSION.SDK_INT >= 31) Modifier.blur(14.dp) else Modifier),
-                )
+                val image = remember(bitmap) { bitmap.asImageBitmap() }
+                if (BuildConfig.SMOOTH_LENS_HOP) {
+                    // Lab: no blur; the last frame keeps following the zoom gesture while the other lens starts,
+                    // so the zoom never visibly stops. Zooming out below the frame's own view, its edges are filled
+                    // with a soft, blurred copy of itself (as flagship transitions do).
+                    val scale = (controller.zoomUi.zoom / frameZoom).coerceIn(0.3f, 4f)
+                    if (scale < 0.999f) {
+                        Image(
+                            bitmap = image, contentDescription = null, contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                                .then(if (Build.VERSION.SDK_INT >= 31) Modifier.blur(28.dp) else Modifier),
+                        )
+                    }
+                    Image(
+                        bitmap = image, contentDescription = null, contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize().graphicsLayer { scaleX = scale; scaleY = scale },
+                    )
+                } else {
+                    Image(
+                        bitmap = image,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .then(if (Build.VERSION.SDK_INT >= 31) Modifier.blur(14.dp) else Modifier),
+                    )
+                }
             }
         }
 

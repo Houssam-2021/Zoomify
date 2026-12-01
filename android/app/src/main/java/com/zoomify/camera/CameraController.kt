@@ -131,6 +131,8 @@ class CameraController(private val activity: ComponentActivity) {
     var lastCapture by mutableStateOf<LastCapture?>(null); private set
     var focusPoint by mutableStateOf<Offset?>(null); private set
     var freezeFrame by mutableStateOf<Bitmap?>(null); private set
+    /** The zoom the freeze-frame was captured at, so the UI can keep zooming it during a lens hop (Lab). */
+    var freezeZoom by mutableFloatStateOf(1f); private set
     var toast by mutableStateOf<String?>(null)
     var cameraStatus by mutableStateOf("READY"); private set
     var sourceInfo by mutableStateOf("LIVE SOURCE"); private set
@@ -810,7 +812,8 @@ class CameraController(private val activity: ComponentActivity) {
         camera.cameraInfo.zoomState.observe(activity, observer)
         val state = camera.cameraInfo.zoomState.value
         updateZoomRange(state?.minZoomRatio ?: 1f, state?.maxZoomRatio ?: 1f)
-        zoomAnimator.snapTo(if (keepZoom) previousZoom else 1f)
+        // Lab's smooth lens hop: the zoom spring keeps running through the hop instead of jumping to its target.
+        if (!(BuildConfig.SMOOTH_LENS_HOP && lensHopInProgress)) zoomAnimator.snapTo(if (keepZoom) previousZoom else 1f)
         applyExposure()
         if (torchOn) camera.cameraControl.enableTorch(true)
     }
@@ -1054,6 +1057,7 @@ class CameraController(private val activity: ComponentActivity) {
             return hopDuringRecording(next)
         }
         lensHopInProgress = true
+        freezeZoom = zoomUi.zoom
         freezeFrame = previewView.bitmap
         activeLens = next
         activity.lifecycleScope.launch {

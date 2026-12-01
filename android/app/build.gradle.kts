@@ -19,6 +19,9 @@ android {
         targetSdk = 36
         versionCode = (project.findProperty("zoomifyTestVersionCode") as String?)?.toInt() ?: zoomifyVersionCode
         versionName = "1.2-beta.17"
+        manifestPlaceholders["appLabel"] = "MegaCam"
+        // Experimental features, on only in the private "lab" build (MegaCam Lab, installed with adb, never on Play).
+        buildConfigField("boolean", "SMOOTH_LENS_HOP", "false")
     }
 
     buildTypes {
@@ -28,6 +31,16 @@ android {
             // (.github/workflows/android.yml). No signing key or password is stored in this repository.
         }
         // Debug builds use Android's standard local debug key (~/.android/debug.keystore), never committed.
+        // MegaCam Lab: a private test build that installs next to the Play version (its own package) so new ideas
+        // can be tried on a real phone before they reach testers. Debug-signed, never uploaded to Google Play.
+        create("lab") {
+            initWith(getByName("debug"))
+            applicationIdSuffix = ".lab"
+            versionNameSuffix = "-lab"
+            manifestPlaceholders["appLabel"] = "MegaCam Lab"
+            buildConfigField("boolean", "SMOOTH_LENS_HOP", "true")
+            matchingFallbacks += listOf("debug")
+        }
     }
 
     compileOptions {
@@ -37,6 +50,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     testOptions {
