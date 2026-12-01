@@ -16,7 +16,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
-enum class LineIcon { TIMER, GRID, TORCH, SETTINGS, SWITCH, GALLERY }
+enum class LineIcon { TIMER, GRID, TORCH, SETTINGS, SWITCH, GALLERY, PILL }
 
 /** Stroke icons drawn on a 24-unit grid, after Velora's SVG set. */
 @Composable
@@ -53,6 +53,12 @@ fun LineIconView(icon: LineIcon, tint: Color, size: Dp = 20.dp) {
                 drawArc(tint, 200f, 130f, false, p(4f, 4f), Size(16 * u, 16 * u), style = stroke)
                 drawArc(tint, 20f, 130f, false, p(4f, 4f), Size(16 * u, 16 * u), style = stroke)
                 drawCircle(tint, radius = 3 * u, center = p(12f, 12f), style = stroke)
+            }
+            LineIcon.PILL -> {
+                // A small pill with a dot and a line of text: the info pill burned into videos.
+                drawRoundRect(tint, p(2f, 8f), Size(20 * u, 8 * u), CornerRadius(4 * u), style = stroke)
+                drawCircle(tint, radius = 1.2f * u, center = p(7f, 12f))
+                line(10.5f, 12f, 17.5f, 12f)
             }
             LineIcon.GALLERY -> {
                 drawRoundRect(tint, p(3f, 3f), Size(18 * u, 18 * u), CornerRadius(3 * u), style = stroke)

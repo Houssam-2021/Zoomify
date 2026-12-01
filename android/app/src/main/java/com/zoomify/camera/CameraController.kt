@@ -137,6 +137,8 @@ class CameraController(private val activity: ComponentActivity) {
     var freezeFrame by mutableStateOf<Bitmap?>(null); private set
     /** The zoom the freeze-frame was captured at, so the UI can keep zooming it during a lens hop (Lab). */
     var freezeZoom by mutableFloatStateOf(1f); private set
+    /** Lab: burn the glass info pill (phone · resolution · fps · MegaCam) into recordings. */
+    var watermarkOn by mutableStateOf(false); private set
     var toast by mutableStateOf<String?>(null)
     var cameraStatus by mutableStateOf("READY"); private set
     var sourceInfo by mutableStateOf("LIVE SOURCE"); private set
@@ -250,6 +252,7 @@ class CameraController(private val activity: ComponentActivity) {
         smoothness = s.smoothness
         timerSeconds = s.timerSeconds
         gridOn = s.gridOn
+        watermarkOn = s.watermark
     }
 
     /** Saves every user choice (called on each change and when the app goes to the background). */
@@ -262,7 +265,7 @@ class CameraController(private val activity: ComponentActivity) {
             photoPipeline = photoPipeline, photoFormat = photoFormat, previewPerformance = previewPerformance,
             sharpening = sharpening, hardwareAssist = hardwareAssist, mirrorFront = mirrorFront,
             micEnabled = micEnabled, blurStrength = blurStrength, smoothness = smoothness,
-            timerSeconds = timerSeconds, gridOn = gridOn,
+            timerSeconds = timerSeconds, gridOn = gridOn, watermark = watermarkOn,
         )
     )
     private val vibrator: Vibrator? = activity.getSystemService(Vibrator::class.java)
@@ -1201,6 +1204,29 @@ class CameraController(private val activity: ComponentActivity) {
         saveSettings()
     }
 
+    fun toggleWatermark() {
+        watermarkOn = !watermarkOn
+        saveSettings()
+        toast = if (watermarkOn) "Info pill on · shown in videos" else "Info pill off"
+    }
+
+    /** The pill's text for this recording: phone name, the resolution really recorded, frame rate, MegaCam. */
+    private fun watermarkTextNow(): String? {
+        if (!BuildConfig.LAB || !watermarkOn) return null
+        val device = runCatching {
+            android.provider.Settings.Global.getString(activity.contentResolver, android.provider.Settings.Global.DEVICE_NAME)
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: android.os.Build.MODEL
+        val size = videoCapture?.resolutionInfo?.resolution
+        val long = size?.let { max(it.width, it.height) } ?: 0
+        val res = when {
+            long >= 3800 -> "4K"
+            long >= 1900 -> "1080p"
+            long >= 1200 -> "720p"
+            else -> videoResolution.label
+        }
+        return "$device · $res · $activeFps fps · MegaCam"
+    }
+
     fun toggleGrid() {
         gridOn = !gridOn
         saveSettings()
@@ -1528,6 +1554,7 @@ class CameraController(private val activity: ComponentActivity) {
         lensLockNoticeShown = false
         recordingLenses.clear()
         recordingLenses += "camera " + (activeLens?.id ?: "main")
+        processor.watermarkText = watermarkTextNow()
         isRecording = true
         recordingStartedAt = SystemClock.elapsedRealtime()
         buzz(25)
@@ -1561,6 +1588,7 @@ class CameraController(private val activity: ComponentActivity) {
     }
 
     private fun stopRecording() {
+        processor.watermarkText = null
         if (BuildConfig.SMOOTH_LENS_HOP && segmentRecording) {
             stopSegmentedRecording()
             return
@@ -1607,6 +1635,7 @@ class CameraController(private val activity: ComponentActivity) {
         recordingStartedAt = SystemClock.elapsedRealtime()
         buzz(25)
         toast = "Lab recording · lens switching on"
+        processor.watermarkText = watermarkTextNow()
         segmentStarts.clear()
         val hasMic = ContextCompat.checkSelfPermission(activity, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
@@ -1686,6 +1715,7 @@ class CameraController(private val activity: ComponentActivity) {
         if (!segmentRecording) return
         segmentRecording = false
         isRecording = false
+        processor.watermarkText = null
         if (lensHopInProgress && freezeFrame != null) {
             // Stopped in the middle of a lens switch: stay on the current lens and release the held picture.
             lensHopInProgress = false

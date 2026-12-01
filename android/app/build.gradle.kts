@@ -22,6 +22,7 @@ android {
         manifestPlaceholders["appLabel"] = "MegaCam"
         // Experimental features, on only in the private "lab" build (MegaCam Lab, installed with adb, never on Play).
         buildConfigField("boolean", "SMOOTH_LENS_HOP", "false")
+        buildConfigField("boolean", "LAB", "false")
     }
 
     buildTypes {
@@ -39,6 +40,7 @@ android {
             versionNameSuffix = "-lab"
             manifestPlaceholders["appLabel"] = "MegaCam Lab"
             buildConfigField("boolean", "SMOOTH_LENS_HOP", "true")
+            buildConfigField("boolean", "LAB", "true")
             matchingFallbacks += listOf("debug")
         }
     }

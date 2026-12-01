@@ -294,6 +294,9 @@ private fun TopBar(controller: CameraController, onSettings: () -> Unit) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             IconButton(LineIcon.TIMER, active = controller.timerSeconds != 0) { controller.cycleTimer() }
             IconButton(LineIcon.GRID, active = controller.gridOn) { controller.toggleGrid() }
+            if (BuildConfig.LAB && controller.mode == CaptureMode.VIDEO) {
+                IconButton(LineIcon.PILL, active = controller.watermarkOn) { controller.toggleWatermark() }
+            }
             IconButton(LineIcon.TORCH, active = controller.torchOn) { controller.toggleTorch() }
             IconButton(LineIcon.SETTINGS, active = false, onClick = onSettings)
         }

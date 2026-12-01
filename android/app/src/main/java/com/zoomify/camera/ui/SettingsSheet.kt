@@ -53,6 +53,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.zoomify.camera.BuildConfig
 import com.zoomify.camera.CameraController
 import com.zoomify.camera.CaptureMode
 import com.zoomify.camera.ColorLook
@@ -180,6 +181,13 @@ fun SettingsSheet(c: CameraController, onDismiss: () -> Unit) {
                 Toggle("Log view assist", "Shows Log converted to Rec.709 in the viewfinder. Recordings stay Log.",
                     c.logViewAssist, c::toggleLogViewAssist)
                 ActionButton("Save MegaCam Log → Rec709 LUT (.cube)", c::exportLogLut)
+            }
+
+            if (BuildConfig.LAB) {
+                Toggle("Info pill in videos (Lab)",
+                    "A glass pill at the bottom of recordings with this phone's name, the resolution, the frame rate and " +
+                        "MegaCam. Cinematic path only. Also on the pill icon at the top while in Video mode.",
+                    c.watermarkOn, c::toggleWatermark)
             }
 
             Section("COLOR")

@@ -32,6 +32,7 @@ data class SavedSettings(
     val smoothness: Float = 0.65f,
     val timerSeconds: Int = 0,
     val gridOn: Boolean = false,
+    val watermark: Boolean = false,
 ) {
     fun toMap(): Map<String, String> = buildMap {
         put("mode", mode.name)
@@ -58,6 +59,7 @@ data class SavedSettings(
         put("smoothness", smoothness.toString())
         put("timerSeconds", timerSeconds.toString())
         put("gridOn", gridOn.toString())
+        put("watermark", watermark.toString())
     }
 
     companion object {
@@ -90,6 +92,7 @@ data class SavedSettings(
                 smoothness = unit("smoothness", d.smoothness),
                 timerSeconds = m["timerSeconds"]?.toIntOrNull()?.takeIf { it in setOf(0, 3, 10) } ?: d.timerSeconds,
                 gridOn = bool("gridOn", d.gridOn),
+                watermark = bool("watermark", d.watermark),
             )
         }
 

@@ -61,6 +61,7 @@ class ZoomBlurProcessor : SurfaceProcessor {
 
     private var mainProgram = 0
     private var copyProgram = 0
+    private var glassProgram = 0
     private var dummyTexture = 0
     private var lutTexture = 0
     private var lutSize = 0
@@ -77,6 +78,7 @@ class ZoomBlurProcessor : SurfaceProcessor {
     private class Target(
         val surface: EGLSurface, val isPreview: Boolean, val width: Int, val height: Int,
         val window: android.view.Surface? = null,
+        val isVideo: Boolean = false,
     ) {
         val framebuffers = IntArray(2)
         val textures = IntArray(2)
@@ -332,7 +334,8 @@ class ZoomBlurProcessor : SurfaceProcessor {
             return
         }
         val isPreview = (surfaceOutput.targets and CameraEffect.PREVIEW) != 0
-        outputs[surfaceOutput] = Target(eglSurface, isPreview, surfaceOutput.size.width, surfaceOutput.size.height, surface)
+        val isVideo = (surfaceOutput.targets and CameraEffect.VIDEO_CAPTURE) != 0
+        outputs[surfaceOutput] = Target(eglSurface, isPreview, surfaceOutput.size.width, surfaceOutput.size.height, surface, isVideo)
     }
 
     // endregion
@@ -407,6 +410,7 @@ class ZoomBlurProcessor : SurfaceProcessor {
                 GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
                 drawCamera(target.width, target.height, digital, blur * grade.blurScale, grade, 0f, seed, dummyTexture, angle, warp)
                 EGLExt.eglPresentationTimeANDROID(display, target.surface, continuousVideoTimestamp(timestamp))
+                drawWatermark(target)
                 EGL14.eglSwapBuffers(display, target.surface)
                 videoFrames++
             }
@@ -458,6 +462,7 @@ class ZoomBlurProcessor : SurfaceProcessor {
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, target.textures[current])
         GLES20.glUniform1i(uniform(copyProgram, "uTexture"), 0)
         drawQuad(copyProgram)
+        drawWatermark(target)
         EGL14.eglSwapBuffers(display, target.surface)
 
         target.index = previous
@@ -507,6 +512,78 @@ class ZoomBlurProcessor : SurfaceProcessor {
         GLES20.glUniform1f(uniform(p, "uCrop"), if (grade.horizon) horizonCrop else 1f)
         GLES20.glUniform1f(uniform(p, "uAspect"), width.toFloat() / height.toFloat())
         drawQuad(p)
+    }
+
+    /**
+     * MegaCam Lab: a liquid-glass pill burned into the recording (bottom centre), e.g. "Galaxy A36 · 1080p · 30 fps
+     * · MegaCam". Drawn on outputs that feed the video; null = off. The area behind the pill is copied from the
+     * frame just drawn and refracted/blurred in the pill, like the zoom slider's glass.
+     */
+    @Volatile var watermarkText: String? = null
+    private var pillTextTexture = 0
+    private var pillTextKey = ""
+    private var pillWidth = 0
+    private var pillHeight = 0
+    private var behindTexture = 0
+    private var behindWidth = 0
+    private var behindHeight = 0
+
+    private fun drawWatermark(target: Target) {
+        val text = watermarkText ?: return
+        if (!target.isVideo || glassProgram == 0) return
+        val scale = minOf(target.width, target.height) / 1080f
+        val key = "$text|${(scale * 100).toInt()}"
+        if (key != pillTextKey) {
+            // Text rendered once with Android's text engine, uploaded as a texture (white on transparent).
+            val font = 30f * scale
+            val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = android.graphics.Color.WHITE
+                textSize = font
+                typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+                letterSpacing = 0.03f
+            }
+            val h = (font * 2.1f).toInt().coerceAtLeast(8)
+            val w = (paint.measureText(text) + h * 1.2f).toInt().coerceAtMost(target.width - 8)
+            val bitmap = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
+            val canvas = android.graphics.Canvas(bitmap)
+            val baseline = h / 2f - (paint.descent() + paint.ascent()) / 2f
+            canvas.drawText(text, (w - paint.measureText(text)) / 2f, baseline, paint)
+            if (pillTextTexture == 0) {
+                val ids = IntArray(1); GLES20.glGenTextures(1, ids, 0); pillTextTexture = ids[0]
+            }
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pillTextTexture)
+            setTextureParameters(GLES20.GL_TEXTURE_2D)
+            android.opengl.GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
+            bitmap.recycle()
+            pillWidth = w; pillHeight = h; pillTextKey = key
+        }
+        val x = (target.width - pillWidth) / 2
+        val y = (pillHeight * 0.9f + 24f * scale).toInt()
+        if (behindTexture == 0) {
+            val ids = IntArray(1); GLES20.glGenTextures(1, ids, 0); behindTexture = ids[0]
+        }
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, behindTexture)
+        if (behindWidth != pillWidth || behindHeight != pillHeight) {
+            GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, pillWidth, pillHeight, 0,
+                GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
+            setTextureParameters(GLES20.GL_TEXTURE_2D)
+            behindWidth = pillWidth; behindHeight = pillHeight
+        }
+        GLES20.glCopyTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, x, y, pillWidth, pillHeight)
+        GLES20.glViewport(x, y, pillWidth, pillHeight)
+        GLES20.glEnable(GLES20.GL_BLEND)
+        GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+        GLES20.glUseProgram(glassProgram)
+        GLES20.glUniform1i(uniform(glassProgram, "uBehind"), 0)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, pillTextTexture)
+        GLES20.glUniform1i(uniform(glassProgram, "uText"), 1)
+        GLES20.glUniform2f(uniform(glassProgram, "uSize"), pillWidth.toFloat(), pillHeight.toFloat())
+        drawQuad(glassProgram)
+        GLES20.glDisable(GLES20.GL_BLEND)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glViewport(0, 0, target.width, target.height)
     }
 
     private fun drawQuad(program: Int) {
@@ -561,6 +638,7 @@ class ZoomBlurProcessor : SurfaceProcessor {
 
         mainProgram = buildProgram(VERTEX_SHADER, CAMERA_SHADER)
         copyProgram = buildProgram(VERTEX_SHADER, COPY_SHADER)
+        glassProgram = buildProgram(VERTEX_SHADER, GLASS_PILL_SHADER)   // optional: 0 just means no watermark
         val ids = IntArray(1)
         GLES20.glGenTextures(1, ids, 0)
         dummyTexture = ids[0]
@@ -637,6 +715,44 @@ varying vec2 vUv;
 void main() {
     gl_Position = aPosition;
     vUv = aPosition.xy * 0.5 + 0.5;
+}
+"""
+
+        /** Liquid-glass pill: refracted, blurred copy of what's behind it, a light rim and the text on top. */
+        const val GLASS_PILL_SHADER = """
+precision mediump float;
+varying vec2 vUv;
+uniform sampler2D uBehind;
+uniform sampler2D uText;
+uniform vec2 uSize;
+float sdPill(vec2 p, vec2 b) {
+    float r = b.y;
+    vec2 q = abs(p) - b + vec2(r);
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+void main() {
+    vec2 p = vUv * uSize;
+    vec2 c = uSize * 0.5;
+    float d = sdPill(p - c, c - vec2(1.0));
+    if (d > 1.0) discard;
+    float inner = clamp(-d / (uSize.y * 0.5), 0.0, 1.0);
+    vec2 n = normalize(p - c + vec2(0.0001));
+    float bend = (1.0 - inner) * (1.0 - inner);
+    vec2 uv = vUv - n * bend * vec2(uSize.y / uSize.x, 1.0) * 0.16;
+    vec2 px = 1.0 / uSize;
+    vec3 col = vec3(0.0);
+    for (int i = -2; i <= 2; i++) {
+        for (int j = -1; j <= 1; j++) {
+            col += texture2D(uBehind, clamp(uv + vec2(float(i), float(j)) * 3.0 * px, 0.0, 1.0)).rgb;
+        }
+    }
+    col /= 15.0;
+    col = mix(col, vec3(0.06), 0.32);
+    float rim = 1.0 - smoothstep(0.0, 0.12, inner);
+    col += rim * (0.22 + 0.18 * n.y);
+    float t = texture2D(uText, vec2(vUv.x, 1.0 - vUv.y)).a;
+    col = mix(col, vec3(1.0), t);
+    gl_FragColor = vec4(col, clamp(0.5 - d, 0.0, 1.0));
 }
 """
 
