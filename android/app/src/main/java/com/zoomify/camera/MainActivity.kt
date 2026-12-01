@@ -71,6 +71,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        if (::controller.isInitialized) controller.resumeAfterStop()
+    }
+
     override fun onStop() {
         super.onStop()
         controller.stopRecordingIfNeeded()

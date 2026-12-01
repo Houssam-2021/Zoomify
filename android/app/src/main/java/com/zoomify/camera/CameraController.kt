@@ -94,6 +94,14 @@ private const val CROP_SHARPEN = 0.35f
 /** Lens switching during a recording (see maybeHopLens). Off: CameraX's recorder froze after the rebind. */
 private const val RECORDING_LENS_SWITCH = false
 
+/** Lab: continuous separate sound across lens switches. Off: the instant cut (sound cut with the picture) was preferred. */
+private const val UNCUT_SOUND = false
+
+/** Live Photo (Lab): seconds of video kept before and after the shot, and the longest idle buffer. */
+private const val LIVE_BEFORE_MS = 1500L
+private const val LIVE_AFTER_MS = 1500L
+private const val LIVE_BUFFER_MAX_MS = 20_000L
+
 /** Lab: where the zoom holds while the ultra-wide starts (just below the 0.97x switch point, so no hop back). */
 private const val ULTRA_WIDE_HOLD_ZOOM = 0.95f
 
@@ -410,7 +418,13 @@ class CameraController(private val activity: ComponentActivity) {
         activity.lifecycleScope.launch { statusLoop() }
     }
 
+    /** Back in the app: restart the Live Photo buffer (the camera itself resumes with the lifecycle). */
+    fun resumeAfterStop() {
+        if (started && mode == CaptureMode.LIVE) activity.lifecycleScope.launch { delay(600); startLiveBuffer() }
+    }
+
     fun stopRecordingIfNeeded() {
+        stopLiveBuffer()
         if (isRecording) stopRecording()
     }
 
@@ -463,6 +477,7 @@ class CameraController(private val activity: ComponentActivity) {
     private fun bind(keepZoom: Boolean) {
         val provider = provider ?: return
         if (isRecording && !segmentSwitch) return
+        stopLiveBuffer()
         val previousZoom = zoomAnimator.targetZoom
         val front = lensFacing == CameraSelector.LENS_FACING_FRONT
         val mainSelector = if (front) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
@@ -648,6 +663,19 @@ class CameraController(private val activity: ComponentActivity) {
             }
             digitalZoomAllowed = effectivePath == VideoPath.CINEMATIC
         }
+        if (mode == CaptureMode.LIVE) {
+            // Live Photo: a 1080p video stream next to the photo one, recorded continuously as a rolling buffer.
+            val recorder = Recorder.Builder()
+                .setQualitySelector(QualitySelector.from(
+                    androidx.camera.video.Quality.FHD,
+                    FallbackStrategy.lowerQualityOrHigherThan(androidx.camera.video.Quality.FHD)))
+                .setTargetVideoEncodingBitRate(12_000_000)
+                .build()
+            val live = VideoCapture.Builder(recorder).setTargetRotation(targetRotation).build()
+            videoCapture = live
+            useCases += live
+            effectTargets = CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE
+        }
 
         val wantFps = if (isVideo) frameRate else null
         var boundTargets = effectTargets
@@ -695,6 +723,7 @@ class CameraController(private val activity: ComponentActivity) {
         fpsMeter.reset()
         val generation = ++bindGeneration
         if (isVideo && activeFps == 60) verify60(generation)
+        if (mode == CaptureMode.LIVE) startLiveBuffer()
     }
 
     /** Confirms the camera really delivers ~60 distinct frames per second; otherwise falls back to 30 and says so. */
@@ -1442,6 +1471,7 @@ class CameraController(private val activity: ComponentActivity) {
     fun shutter() {
         when (mode) {
             CaptureMode.PHOTO -> takePhoto()
+            CaptureMode.LIVE -> takeLivePhoto()
             CaptureMode.VIDEO -> if (isRecording) stopRecording() else startRecording()
         }
     }
@@ -1528,6 +1558,7 @@ class CameraController(private val activity: ComponentActivity) {
 
     /** Called on the IO thread. */
     private fun finishCapture(uri: Uri?, message: String?) {
+        livePhotoSaved?.let { listener -> livePhotoSaved = null; listener(uri) }
         val bitmap = uri?.let { MediaStoreHelper.loadThumbnail(activity, it) }
         mainExecutor.execute {
             photoBusy = false
@@ -1639,7 +1670,7 @@ class CameraController(private val activity: ComponentActivity) {
         segmentStarts.clear()
         val hasMic = ContextCompat.checkSelfPermission(activity, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
-        labAudio = if (micEnabled && hasMic) {
+        labAudio = if (UNCUT_SOUND && micEnabled && hasMic) {
             LabAudioRecorder(File(activity.cacheDir, "lab_audio.m4a").also { it.delete() }).also { it.start() }
         } else null
         startSegment()
@@ -1768,6 +1799,131 @@ class CameraController(private val activity: ComponentActivity) {
                     }
                 }
             }
+        }
+    }
+
+    // endregion
+
+    // region MegaCam Lab: Live Photo
+
+    /*
+     * In LIVE mode a 1080p video stream is recorded continuously into a cache file (the rolling buffer). On the
+     * shutter, the full-quality photo is taken as usual, recording continues for LIVE_AFTER_MS, then the buffer is
+     * finished and [shot - LIVE_BEFORE_MS, shot + LIVE_AFTER_MS] is cut out (from the keyframe before) and appended
+     * to the photo as a Motion Photo. The buffer then restarts; it also restarts every LIVE_BUFFER_MAX_MS so the file
+     * stays small while waiting.
+     */
+    private var liveRecording: Recording? = null
+    private var liveFile: File? = null
+    private var liveStartNanos = 0L
+    private var liveShotNanos = 0L
+    private var liveShotPending = false
+    private var livePhotoUri: Uri? = null
+    private var livePhotoDone = false
+    private var liveClip: File? = null
+    private var liveClipPresentationUs = 0L
+    private var liveClipDone = false
+    private var livePhotoSaved: ((Uri?) -> Unit)? = null
+    private var liveGeneration = 0
+
+    private fun startLiveBuffer() {
+        if (mode != CaptureMode.LIVE || liveRecording != null) return
+        val capture = videoCapture ?: return
+        val generation = ++liveGeneration
+        val file = File(activity.cacheDir, "live_buffer_$generation.mp4").also { it.delete() }
+        liveFile = file
+        liveStartNanos = 0L
+        val hasMic = ContextCompat.checkSelfPermission(activity, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        val pending = capture.output.prepareRecording(activity, FileOutputOptions.Builder(file).build())
+        liveRecording = try {
+            (if (micEnabled && hasMic) pending.withAudioEnabled() else pending).start(mainExecutor) { event ->
+                val recorded = event.recordingStats.recordedDurationNanos
+                if (recorded > 0) {
+                    val estimate = System.nanoTime() - recorded
+                    if (liveStartNanos == 0L || estimate < liveStartNanos) liveStartNanos = estimate
+                }
+                if (event is VideoRecordEvent.Finalize) onLiveBufferFinished(file, generation)
+            }
+        } catch (e: Exception) {
+            Log.w("Zoomify", "Live Photo buffer couldn't start", e); null
+        }
+        // Keep the buffer short while waiting for a shot.
+        activity.lifecycleScope.launch {
+            delay(LIVE_BUFFER_MAX_MS)
+            if (generation == liveGeneration && !liveShotPending && liveRecording != null) liveRecording?.stop()
+        }
+    }
+
+    private fun stopLiveBuffer() {
+        liveGeneration++
+        liveRecording?.stop()
+        liveRecording = null
+        if (liveShotPending && !liveClipDone) {
+            // Interrupted mid-shot (mode change, app closed): keep the photo, without its clip.
+            liveClip = null
+            liveClipDone = true
+            maybeFinishLivePhoto()
+        }
+    }
+
+    private fun takeLivePhoto() {
+        if (photoBusy || liveShotPending || imageCapture == null) return
+        if (liveRecording == null) { takePhoto(); return }   // no buffer: an ordinary photo
+        liveShotPending = true
+        liveShotNanos = System.nanoTime()
+        livePhotoUri = null; livePhotoDone = false
+        liveClip = null; liveClipDone = false
+        livePhotoSaved = { uri -> mainExecutor.execute { livePhotoUri = uri; livePhotoDone = true; maybeFinishLivePhoto() } }
+        photoBusy = true
+        captureNow()
+        activity.lifecycleScope.launch {
+            delay(LIVE_AFTER_MS)
+            liveRecording?.stop()
+        }
+    }
+
+    private fun onLiveBufferFinished(file: File, generation: Int) {
+        // A buffer stopped by a rebind or mode change is stale: a newer one may already be running.
+        if (generation != liveGeneration) { file.delete(); return }
+        liveRecording = null
+        if (!liveShotPending || liveClipDone) {
+            file.delete()
+            if (mode == CaptureMode.LIVE && !isRecording) startLiveBuffer()
+            return
+        }
+        val start = liveStartNanos
+        val shot = liveShotNanos
+        ioExecutor.execute {
+            val clip = File(activity.cacheDir, "live_clip.mp4").also { it.delete() }
+            val shotUs = if (start > 0L) (shot - start) / 1000 else 0L
+            val clipStart = MediaStoreHelper.trimClip(file, clip, shotUs - LIVE_BEFORE_MS * 1000, shotUs + LIVE_AFTER_MS * 1000)
+            file.delete()
+            mainExecutor.execute {
+                liveClip = if (clipStart != null) clip else null
+                liveClipPresentationUs = if (clipStart != null) (shotUs - clipStart).coerceAtLeast(0) else 0L
+                liveClipDone = true
+                maybeFinishLivePhoto()
+                if (mode == CaptureMode.LIVE && !isRecording) startLiveBuffer()
+            }
+        }
+    }
+
+    private fun maybeFinishLivePhoto() {
+        if (!liveShotPending || !livePhotoDone || !liveClipDone) return
+        liveShotPending = false
+        val uri = livePhotoUri
+        val clip = liveClip
+        val presentation = liveClipPresentationUs
+        if (uri == null || clip == null) {
+            if (uri != null) toast = "Photo saved · the live clip couldn't be made"
+            clip?.delete()
+            return
+        }
+        ioExecutor.execute {
+            val ok = MediaStoreHelper.makeMotionPhoto(activity, uri, clip, presentation)
+            clip.delete()
+            mainExecutor.execute { toast = if (ok) "Live Photo saved" else "Photo saved · the live clip couldn't be added" }
         }
     }
 

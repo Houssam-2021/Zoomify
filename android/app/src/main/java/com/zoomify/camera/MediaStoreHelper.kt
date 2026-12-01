@@ -293,6 +293,114 @@ object MediaStoreHelper {
         }
     }
 
+    /**
+     * MegaCam Lab, Live Photo: copies [startUs]..[endUs] (relative to the file's first sample) of [src] into
+     * [dst] without re-encoding. The clip starts at the video keyframe at or before [startUs]. Returns the clip's
+     * start in the source's timeline, or null on failure.
+     */
+    fun trimClip(src: File, dst: File, startUs: Long, endUs: Long): Long? {
+        val ex = MediaExtractor()
+        return try {
+            ex.setDataSource(src.absolutePath)
+            var videoIn = -1; var audioIn = -1
+            for (i in 0 until ex.trackCount) {
+                val mime = ex.getTrackFormat(i).getString(MediaFormat.KEY_MIME) ?: continue
+                if (mime.startsWith("video/") && videoIn < 0) videoIn = i
+                if (mime.startsWith("audio/") && audioIn < 0) audioIn = i
+            }
+            if (videoIn < 0) return null
+            val rotation = runCatching {
+                MediaMetadataRetriever().run {
+                    try { setDataSource(src.absolutePath); extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toInt() ?: 0 }
+                    finally { release() }
+                }
+            }.getOrDefault(0)
+            // The file's own zero: its first video sample.
+            ex.selectTrack(videoIn)
+            val base = ex.sampleTime.coerceAtLeast(0)
+            ex.seekTo(base + maxOf(0L, startUs), MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            val clipStart = ex.sampleTime.coerceAtLeast(base)
+            ex.unselectTrack(videoIn)
+
+            val muxer = MediaMuxer(dst.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            muxer.setOrientationHint(rotation)
+            val videoOut = muxer.addTrack(ex.getTrackFormat(videoIn))
+            val audioOut = if (audioIn >= 0) muxer.addTrack(ex.getTrackFormat(audioIn)) else -1
+            muxer.start()
+            ex.selectTrack(videoIn)
+            if (audioIn >= 0) ex.selectTrack(audioIn)
+            ex.seekTo(clipStart, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            val buffer = ByteBuffer.allocate(8 * 1024 * 1024)
+            val info = MediaCodec.BufferInfo()
+            val end = base + endUs
+            while (true) {
+                val size = ex.readSampleData(buffer, 0)
+                if (size < 0) break
+                val t = ex.sampleTime
+                val track = ex.sampleTrackIndex
+                if (t > end) { if (track == videoIn) break; ex.advance(); continue }
+                if (t >= clipStart) {
+                    val out = if (track == videoIn) videoOut else if (track == audioIn) audioOut else -1
+                    if (out >= 0) {
+                        info.set(0, size, t - clipStart,
+                            if (ex.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+                        muxer.writeSampleData(out, buffer, info)
+                    }
+                }
+                ex.advance()
+            }
+            muxer.stop(); muxer.release()
+            clipStart - base
+        } catch (e: Exception) {
+            android.util.Log.w("Zoomify", "Live Photo: trimming the clip failed", e)
+            null
+        } finally { ex.release() }
+    }
+
+    /**
+     * MegaCam Lab, Live Photo: turns the saved JPEG at [photo] into a Motion Photo (Google's format, used by
+     * Google Photos): an XMP block describing the embedded video is inserted after the JPEG's APP segments and
+     * the MP4 is appended after the image. [presentationUs] is the photo's moment within the clip.
+     */
+    fun makeMotionPhoto(context: Context, photo: Uri, clip: File, presentationUs: Long): Boolean = try {
+        val resolver = context.contentResolver
+        val jpeg = resolver.openInputStream(photo)?.use { it.readBytes() } ?: throw IllegalStateException("no photo")
+        require(jpeg.size > 4 && jpeg[0] == 0xFF.toByte() && jpeg[1] == 0xD8.toByte()) { "not a JPEG" }
+        val video = clip.readBytes()
+        val xmp = """<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="MegaCam">""" +
+            """<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">""" +
+            """<rdf:Description rdf:about="" xmlns:GCamera="http://ns.google.com/photos/1.0/camera/"""" +
+            """ xmlns:Container="http://ns.google.com/photos/1.0/container/"""" +
+            """ xmlns:Item="http://ns.google.com/photos/1.0/container/item/"""" +
+            """ GCamera:MotionPhoto="1" GCamera:MotionPhotoVersion="1"""" +
+            """ GCamera:MotionPhotoPresentationTimestampUs="$presentationUs"""" +
+            """ GCamera:MicroVideo="1" GCamera:MicroVideoVersion="1" GCamera:MicroVideoOffset="${video.size}"""" +
+            """ GCamera:MicroVideoPresentationTimestampUs="$presentationUs">""" +
+            """<Container:Directory><rdf:Seq>""" +
+            """<rdf:li rdf:parseType="Resource"><Container:Item Item:Mime="image/jpeg" Item:Semantic="Primary" Item:Length="0" Item:Padding="0"/></rdf:li>""" +
+            """<rdf:li rdf:parseType="Resource"><Container:Item Item:Mime="video/mp4" Item:Semantic="MotionPhoto" Item:Length="${video.size}" Item:Padding="0"/></rdf:li>""" +
+            """</rdf:Seq></Container:Directory></rdf:Description></rdf:RDF></x:xmpmeta>"""
+        val payload = "http://ns.adobe.com/xap/1.0/\u0000".toByteArray(Charsets.ISO_8859_1) + xmp.toByteArray(Charsets.UTF_8)
+        val segLen = payload.size + 2
+        val app1 = byteArrayOf(0xFF.toByte(), 0xE1.toByte(), (segLen shr 8).toByte(), (segLen and 0xFF).toByte()) + payload
+        // Insert after the existing APPn segments (EXIF must stay first).
+        var pos = 2
+        while (pos + 4 <= jpeg.size && jpeg[pos] == 0xFF.toByte() && (jpeg[pos + 1].toInt() and 0xF0) == 0xE0) {
+            val len = ((jpeg[pos + 2].toInt() and 0xFF) shl 8) or (jpeg[pos + 3].toInt() and 0xFF)
+            pos += 2 + len
+        }
+        resolver.openOutputStream(photo, "wt")?.use { out ->
+            out.write(jpeg, 0, pos)
+            out.write(app1)
+            out.write(jpeg, pos, jpeg.size - pos)
+            out.write(video)
+        } ?: throw IllegalStateException("can't write")
+        true
+    } catch (e: Exception) {
+        android.util.Log.w("Zoomify", "Live Photo: making the Motion Photo failed", e)
+        false
+    }
+
     /** Copies a finished MP4 into DCIM/MegaCam. */
     fun copyVideoToGallery(context: Context, file: File, name: String): Uri? {
         val resolver = context.contentResolver

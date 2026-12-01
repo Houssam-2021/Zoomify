@@ -6,7 +6,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.camera.video.Quality
 
-enum class CaptureMode(val label: String) { PHOTO("PHOTO"), VIDEO("VIDEO") }
+enum class CaptureMode(val label: String) { PHOTO("PHOTO"), LIVE("LIVE"), VIDEO("VIDEO") }
 
 /** Velora "Color science". Same maths as Velora's shader (saturation, warm tint, highlight shaping). */
 enum class ColorLook(val label: String, val saturation: Float, val shaped: Boolean) {

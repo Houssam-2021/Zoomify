@@ -463,7 +463,8 @@ private fun BottomUi(controller: CameraController, compact: Boolean, glass: Liqu
             Modifier.padding(top = if (compact) 4.dp else 8.dp, bottom = if (compact) 12.dp else 22.dp),
             horizontalArrangement = Arrangement.spacedBy(35.dp),
         ) {
-            for (item in CaptureMode.entries) {
+            // LIVE (Live Photo) is a MegaCam Lab mode for now.
+            for (item in CaptureMode.entries.filter { it != CaptureMode.LIVE || BuildConfig.LAB }) {
                 Text(
                     item.label,
                     color = if (item == controller.mode) Accent else Color.White.copy(alpha = 0.55f),
