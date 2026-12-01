@@ -63,6 +63,8 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
@@ -298,9 +300,6 @@ private fun TopBar(controller: CameraController, onSettings: () -> Unit) {
             if (BuildConfig.LAB && controller.mode == CaptureMode.VIDEO) {
                 IconButton(LineIcon.PILL, active = controller.watermarkOn) { controller.toggleWatermark() }
             }
-            if (BuildConfig.LAB && controller.mode != CaptureMode.VIDEO) {
-                IconButton(LineIcon.LEVEL, active = controller.photoHorizonLock) { controller.togglePhotoHorizonLock() }
-            }
             IconButton(LineIcon.TORCH, active = controller.torchOn) { controller.toggleTorch() }
             IconButton(LineIcon.SETTINGS, active = false, onClick = onSettings)
         }
@@ -498,11 +497,19 @@ private fun BottomUi(controller: CameraController, compact: Boolean, glass: Liqu
             .padding(start = 23.dp, end = 23.dp, bottom = if (compact) 8.dp else 17.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        ZoomBlock(controller.zoomUi, compact, glass, onZoom = controller::setZoom, onPreset = controller::selectPreset)
-        if (BuildConfig.LAB && lutStrip) LutStrip(controller)
+        // The LUT strip floats above the zoom bar instead of pushing it, so the bar (and its glass) never moves.
+        Box(contentAlignment = Alignment.BottomCenter) {
+            ZoomBlock(controller.zoomUi, compact, glass, onZoom = controller::setZoom, onPreset = controller::selectPreset)
+            if (BuildConfig.LAB && lutStrip) {
+                Box(Modifier.layout { measurable, constraints ->
+                    val placeable = measurable.measure(constraints.copy(minHeight = 0, maxHeight = Constraints.Infinity))
+                    layout(placeable.width, 0) { placeable.place(0, -placeable.height) }
+                }) { LutStrip(controller) }
+            }
+        }
         Row(
             Modifier.padding(top = if (compact) 4.dp else 8.dp, bottom = if (compact) 12.dp else 22.dp),
-            horizontalArrangement = Arrangement.spacedBy(35.dp),
+            horizontalArrangement = Arrangement.spacedBy(if (BuildConfig.LAB) 6.dp else 35.dp),
         ) {
             // LIVE (Live Photo) is a MegaCam Lab mode for now.
             for (item in CaptureMode.entries.filter { it != CaptureMode.LIVE || BuildConfig.LAB }) {
@@ -510,7 +517,7 @@ private fun BottomUi(controller: CameraController, compact: Boolean, glass: Liqu
                     item.label,
                     color = if (item == controller.mode) Accent else Color.White.copy(alpha = 0.55f),
                     fontSize = 12.sp,
-                    letterSpacing = 2.3.sp,
+                    letterSpacing = if (BuildConfig.LAB) 1.2.sp else 2.3.sp,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier
                         .clickable { controller.switchMode(item) }
@@ -523,10 +530,21 @@ private fun BottomUi(controller: CameraController, compact: Boolean, glass: Liqu
                     "LUTS",
                     color = if (lutStrip || controller.lutId != null) Accent else Color.White.copy(alpha = 0.55f),
                     fontSize = 12.sp,
-                    letterSpacing = 2.3.sp,
+                    letterSpacing = 1.2.sp,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier
                         .clickable { lutStrip = !lutStrip }
+                        .padding(horizontal = 5.dp, vertical = 7.dp),
+                )
+                // HORIZON: keeps the picture level in every mode (video: stabilization's horizon lock).
+                Text(
+                    "HORIZON",
+                    color = if (controller.horizonOn) Accent else Color.White.copy(alpha = 0.55f),
+                    fontSize = 12.sp,
+                    letterSpacing = 1.2.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .clickable { controller.toggleHorizon() }
                         .padding(horizontal = 5.dp, vertical = 7.dp),
                 )
             }

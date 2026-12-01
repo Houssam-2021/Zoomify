@@ -193,9 +193,12 @@ fun ZoomGlassBar(state: ZoomUiState, glass: LiquidGlass?, onZoom: (Float) -> Uni
         }
     }
 
-    // Hand the bar + lens geometry (in root pixels) to the viewfinder shader.
+    // Hand the bar + lens geometry (in root pixels) to the viewfinder shader. Reading the bounds here (in
+    // composition) means the glass follows the bar whenever it moves on screen, not only when the zoom changes.
+    val barBounds = bounds
     SideEffect {
-        if (glass != null && bounds.width > 0f) {
+        if (glass != null && barBounds.width > 0f) {
+            val bounds = barBounds
             val cy = bounds.center.y
             glass.update(
                 bar = Rect(bounds.left, cy - barHeight / 2, bounds.right, cy + barHeight / 2),

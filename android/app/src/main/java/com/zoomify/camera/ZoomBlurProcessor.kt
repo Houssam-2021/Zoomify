@@ -568,11 +568,14 @@ class ZoomBlurProcessor : SurfaceProcessor {
         }
         val rot = watermarkRotation
         // On screen the pill is pillWidth x pillHeight; held landscape it lies along a side edge, rotated.
-        val rw = if (rot == 0) pillWidth else pillHeight
-        val rh = if (rot == 0) pillHeight else pillWidth
+        // rot is how far the buffer is turned from the picture as played back (0, 1 = 90°, 2 = 180°, -1 = 270°);
+        // the pill sits at the bottom centre of the picture as viewed.
+        val sideways = rot == 1 || rot == -1
+        val rw = if (sideways) pillHeight else pillWidth
+        val rh = if (sideways) pillWidth else pillHeight
         val margin = (pillHeight * 0.9f + 24f * scale).toInt()
         val x = when (rot) { 1 -> target.width - margin - rw; -1 -> margin; else -> (target.width - rw) / 2 }
-        val y = if (rot == 0) margin else (target.height - rh) / 2
+        val y = when (rot) { 0 -> margin; 2 -> target.height - margin - rh; else -> (target.height - rh) / 2 }
         // The glass bends light from just outside its rim, so the copy behind it includes a margin.
         val pad = (pillHeight * 0.6f).toInt()
         val bw = rw + 2 * pad
@@ -757,7 +760,7 @@ uniform sampler2D uText;
 uniform vec2 uSize;            // pill size, px, along the text
 uniform float uPad;
 uniform float uScale;          // output size / 1080
-uniform float uRot;            // 0 upright, 1 / -1 rotated (landscape recording)
+uniform float uRot;            // 0 upright, 1 / -1 turned 90°, 2 turned 180°
 float sdRound(vec2 p, vec2 b, float r) {
     vec2 q = abs(p) - b + vec2(r);
     return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
@@ -772,11 +775,13 @@ vec2 pillNormal(vec2 p) {
 }
 // Pill uv (along the text, up) <-> buffer uv, for the rotated (landscape) pill.
 vec2 toBuffer(vec2 u) {
+    if (uRot > 1.5) return vec2(1.0) - u;
     if (uRot > 0.5) return vec2(1.0 - u.y, u.x);
     if (uRot < -0.5) return vec2(u.y, 1.0 - u.x);
     return u;
 }
 vec2 toPill(vec2 b) {
+    if (uRot > 1.5) return vec2(1.0) - b;
     if (uRot > 0.5) return vec2(b.y, 1.0 - b.x);
     if (uRot < -0.5) return vec2(1.0 - b.y, b.x);
     return b;

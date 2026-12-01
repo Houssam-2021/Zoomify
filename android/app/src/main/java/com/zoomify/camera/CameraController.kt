@@ -303,6 +303,7 @@ class CameraController(private val activity: ComponentActivity) {
     private var lastHardwareZoom = -1f
     private var lastHardwareZoomAt = 0L
     private var targetRotation = Surface.ROTATION_0
+    private var sensorOrientationDeg = 90
     @Volatile private var lastPhysicalCameraId: String? = null
     @Volatile private var resultZoomRatio: Float? = null
     /** How the phone exposes its back lenses to apps (for diagnostics). */
@@ -528,6 +529,7 @@ class CameraController(private val activity: ComponentActivity) {
         }
         val cameraInfo = provider.getCameraInfo(selector)
         val c2 = Camera2CameraInfo.from(cameraInfo)
+        sensorOrientationDeg = c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
 
         val isVideo = mode == CaptureMode.VIDEO
         val modes = c2.getCameraCharacteristic(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES)
@@ -610,7 +612,7 @@ class CameraController(private val activity: ComponentActivity) {
                 photoFormat == PhotoFormat.RAW_ONLY
             val resolution = ResolutionSelector.Builder()
                 .setAspectRatioStrategy(
-                    if (fullSensor) AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY
+                    if (fullSensor || BuildConfig.LAB) AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY
                     else AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY
                 )
                 .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
@@ -1256,6 +1258,16 @@ class CameraController(private val activity: ComponentActivity) {
         saveSettings()
     }
 
+    /** Lab HORIZON tab: video uses stabilization's horizon lock, photo and live use the levelled crop. */
+    fun toggleHorizon() {
+        if (mode == CaptureMode.VIDEO) {
+            if (isRecording) return
+            chooseStabilization(if (stabilization == Stabilization.HORIZON_LOCK) Stabilization.STANDARD else Stabilization.HORIZON_LOCK)
+            toast = if (stabilization == Stabilization.HORIZON_LOCK) "Horizon lock on for video" else "Horizon lock off for video"
+        } else togglePhotoHorizonLock()
+    }
+    val horizonOn: Boolean get() = if (mode == CaptureMode.VIDEO) stabilization == Stabilization.HORIZON_LOCK else photoHorizonLock
+
     fun togglePhotoHorizonLock() {
         photoHorizonLock = !photoHorizonLock
         saveSettings()
@@ -1270,10 +1282,18 @@ class CameraController(private val activity: ComponentActivity) {
     }
 
     /** Where the pill goes: upright for a portrait recording, along a side edge when the phone is held landscape. */
-    private fun watermarkRotationNow(): Int = when (targetRotation) {
-        Surface.ROTATION_90 -> 1
-        Surface.ROTATION_270 -> -1
-        else -> 0
+    // The video buffer stays in the sensor's orientation and the file carries a rotation tag, so the pill is drawn
+    // turned by that same rotation: it then reads upright at the bottom of the picture as it's played back.
+    private fun watermarkRotationNow(): Int {
+        val device = when (targetRotation) {
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 0
+        }
+        val front = lensFacing == CameraSelector.LENS_FACING_FRONT
+        val r = if (front) (sensorOrientationDeg + device) % 360 else (sensorOrientationDeg - device + 360) % 360
+        return when (r) { 90 -> 1; 180 -> 2; 270 -> -1; else -> 0 }
     }
 
     /** The pill's text for this recording: phone name, the resolution really recorded, frame rate, MegaCam. */
@@ -1585,7 +1605,7 @@ class CameraController(private val activity: ComponentActivity) {
                 val raw = MediaStoreHelper.imageOutputOptions(activity, name, "image/x-adobe-dng", metadata)
                 capture.takePicture(raw, ioExecutor, saved { finishCapture(it.savedUri, "Saved RAW 16-bit DNG") })
             }
-            PhotoFormat.JPEG -> if (digital > 1.01f || look != ColorLook.NEUTRAL || lut != null || level != 0f) {
+            PhotoFormat.JPEG -> if (digital > 1.01f || look != ColorLook.NEUTRAL || lut != null || level != 0f || BuildConfig.LAB) {
                 // Full-resolution camera JPEG, then Velora's colour + digital zoom on the CPU at full resolution.
                 val file = File(activity.cacheDir, "$name.jpg")
                 val options = ImageCapture.OutputFileOptions.Builder(file).setMetadata(metadata).build()
