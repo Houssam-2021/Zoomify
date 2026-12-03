@@ -155,6 +155,12 @@ class CameraController(private val activity: ComponentActivity) {
     var watermarkOn by mutableStateOf(false); private set
     /** Lab: horizon lock in PHOTO and LIVE (level viewfinder; the photo is rotated level and cropped to match). */
     var photoHorizonLock by mutableStateOf(false); private set
+    // MegaCam Lab: Portrait (photo and video). Focus 0 = the person .. 1 = the far background.
+    var portraitOn by mutableStateOf(false); private set
+    var portraitAuto by mutableStateOf(true); private set
+    var portraitFocus by mutableStateOf(0f); private set
+    var portraitStrength by mutableStateOf(0.6f); private set
+    private var liveSegmenter: PortraitSegmenter? = null
     var toast by mutableStateOf<String?>(null)
     var cameraStatus by mutableStateOf("READY"); private set
     var sourceInfo by mutableStateOf("LIVE SOURCE"); private set
@@ -402,6 +408,7 @@ class CameraController(private val activity: ComponentActivity) {
             gyroStab.targetRotation = rotation
             imageCapture?.targetRotation = rotation
             videoCapture?.targetRotation = rotation
+            processor.portraitRotation = watermarkRotationNow()
         }
     }
 
@@ -683,6 +690,8 @@ class CameraController(private val activity: ComponentActivity) {
             effectTargets = when {
                 hdr -> null
                 effectivePath == VideoPath.CINEMATIC -> CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE
+                // Lab Portrait blurs the recording too, so the video goes through the GPU like Cinematic does.
+                BuildConfig.LAB && portraitOn -> CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE
                 else -> CameraEffect.PREVIEW
             }
             digitalZoomAllowed = effectivePath == VideoPath.CINEMATIC
@@ -751,6 +760,9 @@ class CameraController(private val activity: ComponentActivity) {
         if (isVideo && activeFps == 60) verify60(generation)
         if (mode == CaptureMode.LIVE) startLiveBuffer()
         maybeShowLensCutNotice()
+        processor.portraitRotation = watermarkRotationNow()
+        processor.resetPortraitMask()
+        applyPortrait()
     }
 
     /**
@@ -1299,6 +1311,39 @@ class CameraController(private val activity: ComponentActivity) {
         saveSettings()
     }
 
+    /** Lab PORTRAIT tab: lens blur behind people, in PHOTO and VIDEO. */
+    fun togglePortrait() {
+        if (mode == CaptureMode.LIVE) { toast = "Portrait works in PHOTO and VIDEO"; return }
+        if (isRecording) return
+        portraitOn = !portraitOn
+        if (portraitOn && liveSegmenter == null) liveSegmenter = SegmenterFactory.create(stream = true)
+        if (portraitOn && liveSegmenter == null) {
+            portraitOn = false
+            toast = "Portrait needs MegaCam Lab"
+            return
+        }
+        applyPortrait()
+        // Video needs the recording routed through the GPU (rebind); photo only changes the preview.
+        if (mode == CaptureMode.VIDEO) bind(keepZoom = true)
+        toast = if (portraitOn) "Portrait on · Auto focuses on people" else "Portrait off"
+    }
+
+    fun choosePortraitAuto(auto: Boolean) { portraitAuto = auto; applyPortrait() }
+    fun choosePortraitFocus(value: Float) { portraitFocus = value.coerceIn(0f, 1f); applyPortrait() }
+    fun choosePortraitStrength(value: Float) { portraitStrength = value.coerceIn(0f, 1f); applyPortrait() }
+    /** Share of the picture the segmenter sees as people (0 = nobody), for the hint under the sliders. */
+    fun portraitSubjectShare(): Float = processor.portraitSubject
+    /** The blur strength as a lens aperture, f/16 (none) ... f/1.4 (strongest). */
+    fun portraitAperture(): String = "f/%.1f".format(Locale.US, 16.0 * Math.pow(1.4 / 16.0, portraitStrength.toDouble()))
+
+    private fun applyPortrait() {
+        processor.segmenter = liveSegmenter
+        processor.portraitOn = BuildConfig.LAB && portraitOn && mode != CaptureMode.LIVE
+        processor.portraitAuto = portraitAuto
+        processor.portraitFocus = portraitFocus
+        processor.portraitStrength = portraitStrength
+    }
+
     /** Lab HORIZON tab: video uses stabilization's horizon lock, photo and live use the levelled crop. */
     fun toggleHorizon() {
         if (mode == CaptureMode.VIDEO) {
@@ -1653,7 +1698,10 @@ class CameraController(private val activity: ComponentActivity) {
                 capture.takePicture(options, ioExecutor, saved {
                     val result = try {
                         MediaStoreHelper.saveProcessedJpeg(activity, file, digital, look, lut, name,
-                            levelRadians = level, cleanColourNoise = BuildConfig.LAB, keepCropResolution = BuildConfig.LAB)
+                            levelRadians = level, cleanColourNoise = BuildConfig.LAB, keepCropResolution = BuildConfig.LAB,
+                            portrait = if (BuildConfig.LAB && portraitOn && mode == CaptureMode.PHOTO) {
+                                PortraitSettings(portraitAuto, portraitFocus, portraitStrength)
+                            } else null)
                     } catch (e: Throwable) {
                         null
                     }

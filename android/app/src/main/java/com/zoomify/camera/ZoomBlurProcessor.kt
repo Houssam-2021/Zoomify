@@ -62,6 +62,7 @@ class ZoomBlurProcessor : SurfaceProcessor {
     private var mainProgram = 0
     private var copyProgram = 0
     private var glassProgram = 0
+    private var portraitProgram = 0
     private var dummyTexture = 0
     private var lutTexture = 0
     private var lutSize = 0
@@ -85,6 +86,10 @@ class ZoomBlurProcessor : SurfaceProcessor {
         var index = 0
         var historyReady = false
         var hasHistory = false
+        // Portrait: [0] full-size frame (video outputs only), [1] half and [2] quarter size for the lens blur.
+        val portraitFbos = IntArray(3)
+        val portraitTextures = IntArray(3)
+        var hasPortrait = false
     }
 
     // Written from other threads, read on the GL thread.
@@ -274,6 +279,7 @@ class ZoomBlurProcessor : SurfaceProcessor {
     fun release() {
         handler.post {
             released = true
+            segmentExecutor.shutdown()
             for (output in outputs.keys.toList()) removeOutput(output)
             inputSurfaceTexture?.release()
             inputSurfaceTexture = null
@@ -349,6 +355,10 @@ class ZoomBlurProcessor : SurfaceProcessor {
                 GLES20.glDeleteFramebuffers(2, target.framebuffers, 0)
                 GLES20.glDeleteTextures(2, target.textures, 0)
             }
+            if (target.hasPortrait) {
+                GLES20.glDeleteFramebuffers(3, target.portraitFbos, 0)
+                GLES20.glDeleteTextures(3, target.portraitTextures, 0)
+            }
             EGL14.eglDestroySurface(display, target.surface)
         }
         output.close()
@@ -398,6 +408,7 @@ class ZoomBlurProcessor : SurfaceProcessor {
         val texDet = det2(textureMatrix)
         val warp = stabilizerWarp(timestamp, digital)
 
+        updatePortraitState()
         val drawStart = System.nanoTime()
         for ((output, target) in outputs) {
             output.updateTransformMatrix(outputMatrix, textureMatrix)
@@ -406,12 +417,19 @@ class ZoomBlurProcessor : SurfaceProcessor {
             val mirrored = det2(outputMatrix) * texDet < 0f
             val angle = horizon * HorizonMath.outputSign(frontCamera, mirrored)
             if (target.isPreview) {
-                drawPreview(target, digital, previewGrade, pulse * 0.75f, seed, angle, warp)
+                drawPreview(target, digital, previewGrade, pulse * 0.75f, seed, angle, warp, mirrored)
                 previewFrames++
             } else {
                 val grade = videoGrade
-                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
-                drawCamera(target.width, target.height, digital, blur * grade.blurScale, grade, 0f, seed, dummyTexture, angle, warp)
+                if (portraitActive()) {
+                    ensurePortraitBuffers(target)
+                    GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, target.portraitFbos[0])
+                    drawCamera(target.width, target.height, digital, blur * grade.blurScale, grade, 0f, seed, dummyTexture, angle, warp)
+                    drawPortrait(target, target.portraitTextures[0], mirrored)
+                } else {
+                    GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+                    drawCamera(target.width, target.height, digital, blur * grade.blurScale, grade, 0f, seed, dummyTexture, angle, warp)
+                }
                 EGLExt.eglPresentationTimeANDROID(display, target.surface, continuousVideoTimestamp(timestamp))
                 drawWatermark(target)
                 EGL14.eglSwapBuffers(display, target.surface)
@@ -447,6 +465,7 @@ class ZoomBlurProcessor : SurfaceProcessor {
 
     private fun drawPreview(
         target: Target, digital: Float, grade: OutputGrade, mix: Float, seed: Float, angle: Float, warp: FloatArray?,
+        mirrored: Boolean,
     ) {
         ensureHistory(target)
         val current = target.index
@@ -457,14 +476,19 @@ class ZoomBlurProcessor : SurfaceProcessor {
         drawCamera(target.width, target.height, digital, blur * grade.blurScale, grade,
             if (target.historyReady) mix else 0f, seed, target.textures[previous], angle, warp)
 
-        // Pass 2: copy to the screen.
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
-        GLES20.glViewport(0, 0, target.width, target.height)
-        GLES20.glUseProgram(copyProgram)
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, target.textures[current])
-        GLES20.glUniform1i(uniform(copyProgram, "uTexture"), 0)
-        drawQuad(copyProgram)
+        // Pass 2: copy to the screen (through the portrait lens blur when it's on).
+        if (portraitActive()) {
+            maybeSegment(target.textures[current], target.width, target.height, mirrored)
+            drawPortrait(target, target.textures[current], mirrored)
+        } else {
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+            GLES20.glViewport(0, 0, target.width, target.height)
+            GLES20.glUseProgram(copyProgram)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, target.textures[current])
+            GLES20.glUniform1i(uniform(copyProgram, "uTexture"), 0)
+            drawQuad(copyProgram)
+        }
         drawWatermark(target)
         EGL14.eglSwapBuffers(display, target.surface)
 
@@ -516,6 +540,194 @@ class ZoomBlurProcessor : SurfaceProcessor {
         GLES20.glUniform1f(uniform(p, "uAspect"), width.toFloat() / height.toFloat())
         drawQuad(p)
     }
+
+    // region MegaCam Lab: Portrait
+
+    /*
+     * Portrait blur. A person mask (ML Kit selfie segmentation, run on a small copy of the preview every other
+     * frame) gives each pixel a pseudo-depth: the person is near; the background is far, a little nearer towards
+     * the bottom of the picture (the ground). Each pixel is then blurred like a lens would: a disc whose size grows
+     * with the distance from the focus depth, gathered from a quarter-size copy so the disc stays smooth, where a
+     * sample only counts if its own blur reaches this pixel (so the sharp person never smears into the background),
+     * and bright samples weigh more so highlights bloom into round bokeh.
+     */
+    @Volatile var portraitOn = false
+    /** Auto: focus on the person and fade the blur out when nobody is in the picture. */
+    @Volatile var portraitAuto = true
+    /** Manual focus: 0 = the person (near) ... 1 = the far background. */
+    @Volatile var portraitFocus = 0f
+    /** Blur strength 0..1 (shown as f/16 ... f/1.4). */
+    @Volatile var portraitStrength = 0.6f
+    /** Which way is up in the buffer: 0, 1 = turned 90°, 2 = 180°, -1 = 270° (same convention as the pill). */
+    @Volatile var portraitRotation = 0
+    @Volatile var segmenter: PortraitSegmenter? = null
+    /** Share of the picture covered by people in the last mask (for Auto and the on-screen hint). */
+    @Volatile var portraitSubject = 0f
+        private set
+
+    private var maskTexture = 0
+    private var maskReady = false
+    private var maskMirrored = false
+    private var segmentBusy = false
+    private var smallFbo = 0
+    private var smallTexture = 0
+    private var smallW = 0
+    private var smallH = 0
+    private var maskSmoothed: FloatArray? = null
+    private var shownStrength = 0f
+    private var shownFocus = 0.15f
+    private val segmentExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+
+    private fun portraitActive() = (portraitOn || shownStrength > 0.01f) && portraitProgram != 0
+
+    /** Eases the blur strength and focus so switching modes, Auto finding a person or sliders all glide. */
+    private fun updatePortraitState() {
+        val presence = if (portraitAuto) smoothstep(0.008f, 0.035f, portraitSubject) else 1f
+        val wanted = if (portraitOn) portraitStrength * presence else 0f
+        shownStrength += (wanted - shownStrength) * 0.18f
+        if (!portraitOn && shownStrength < 0.01f) shownStrength = 0f
+        val focusDepth = if (portraitAuto) SUBJECT_DEPTH else SUBJECT_DEPTH + (1f - SUBJECT_DEPTH) * portraitFocus
+        shownFocus += (focusDepth - shownFocus) * 0.25f
+    }
+
+    private fun smoothstep(a: Float, b: Float, x: Float): Float {
+        val t = ((x - a) / (b - a)).coerceIn(0f, 1f)
+        return t * t * (3 - 2 * t)
+    }
+
+    private fun newColorTarget(fbos: IntArray, textures: IntArray, i: Int, w: Int, h: Int) {
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textures[i])
+        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, w, h, 0,
+            GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
+        setTextureParameters(GLES20.GL_TEXTURE_2D)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbos[i])
+        GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0,
+            GLES20.GL_TEXTURE_2D, textures[i], 0)
+    }
+
+    private fun ensurePortraitBuffers(target: Target) {
+        if (target.hasPortrait) return
+        GLES20.glGenTextures(3, target.portraitTextures, 0)
+        GLES20.glGenFramebuffers(3, target.portraitFbos, 0)
+        newColorTarget(target.portraitFbos, target.portraitTextures, 0, target.width, target.height)
+        newColorTarget(target.portraitFbos, target.portraitTextures, 1, maxOf(1, target.width / 2), maxOf(1, target.height / 2))
+        newColorTarget(target.portraitFbos, target.portraitTextures, 2, maxOf(1, target.width / 4), maxOf(1, target.height / 4))
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        target.hasPortrait = true
+    }
+
+    private fun copyInto(fbo: Int, w: Int, h: Int, texture: Int) {
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo)
+        GLES20.glViewport(0, 0, w, h)
+        GLES20.glUseProgram(copyProgram)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texture)
+        GLES20.glUniform1i(uniform(copyProgram, "uTexture"), 0)
+        drawQuad(copyProgram)
+    }
+
+    private fun ensureMaskTexture() {
+        if (maskTexture != 0) return
+        val ids = IntArray(1)
+        GLES20.glGenTextures(1, ids, 0)
+        maskTexture = ids[0]
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTexture)
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
+        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE, 1, 1, 0,
+            GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, ByteBuffer.allocateDirect(1))
+        setTextureParameters(GLES20.GL_TEXTURE_2D)
+    }
+
+    /** Draws [source] (this frame, sharp) to the bound window through the lens blur. Leaves framebuffer 0 bound. */
+    private fun drawPortrait(target: Target, source: Int, mirrored: Boolean) {
+        ensurePortraitBuffers(target)
+        ensureMaskTexture()
+        val hw = maxOf(1, target.width / 2); val hh = maxOf(1, target.height / 2)
+        val qw = maxOf(1, target.width / 4); val qh = maxOf(1, target.height / 4)
+        copyInto(target.portraitFbos[1], hw, hh, source)
+        copyInto(target.portraitFbos[2], qw, qh, target.portraitTextures[1])
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        GLES20.glViewport(0, 0, target.width, target.height)
+        val p = portraitProgram
+        GLES20.glUseProgram(p)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, source)
+        GLES20.glUniform1i(uniform(p, "uImage"), 0)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, target.portraitTextures[2])
+        GLES20.glUniform1i(uniform(p, "uSmall"), 1)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTexture)
+        GLES20.glUniform1i(uniform(p, "uMask"), 2)
+        GLES20.glUniform2f(uniform(p, "uPixel"), 1f / target.width, 1f / target.height)
+        GLES20.glUniform1f(uniform(p, "uMaxRadius"), shownStrength * 0.035f * minOf(target.width, target.height))
+        GLES20.glUniform1f(uniform(p, "uFocus"), shownFocus)
+        GLES20.glUniform1f(uniform(p, "uMaskOn"), if (maskReady) 1f else 0f)
+        GLES20.glUniform1f(uniform(p, "uMaskFlip"), if (maskReady && mirrored != maskMirrored) 1f else 0f)
+        GLES20.glUniform1f(uniform(p, "uRot"), portraitRotation.toFloat())
+        drawQuad(p)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+    }
+
+    /** Every other frame, when the last one is done: a small copy of the picture goes to the person segmenter. */
+    private fun maybeSegment(source: Int, width: Int, height: Int, mirrored: Boolean) {
+        val seg = segmenter ?: return
+        if (segmentBusy || frameCount % 2 != 0) return
+        val sw = if (width >= height) 256 else maxOf(16, 256 * width / height)
+        val sh = if (width >= height) maxOf(16, 256 * height / width) else 256
+        if (smallFbo == 0 || sw != smallW || sh != smallH) {
+            val fb = IntArray(1); val tx = IntArray(1)
+            if (smallFbo == 0) { GLES20.glGenFramebuffers(1, fb, 0); GLES20.glGenTextures(1, tx, 0); smallFbo = fb[0]; smallTexture = tx[0] }
+            fb[0] = smallFbo; tx[0] = smallTexture
+            newColorTarget(fb, tx, 0, sw, sh)
+            smallW = sw; smallH = sh
+        }
+        copyInto(smallFbo, sw, sh, source)
+        val pixels = ByteBuffer.allocateDirect(sw * sh * 4).order(ByteOrder.nativeOrder())
+        GLES20.glReadPixels(0, 0, sw, sh, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, pixels)
+        segmentBusy = true
+        val rotation = portraitRotation
+        segmentExecutor.execute {
+            val mask = try { PortraitMask.segmentGlPixels(seg, pixels, sw, sh, rotation) } catch (e: Throwable) {
+                Log.w(TAG, "Portrait segmentation failed", e); null
+            }
+            handler.post {
+                segmentBusy = false
+                if (mask != null && !released) uploadMask(mask, sw, sh, mirrored)
+            }
+        }
+    }
+
+    private fun uploadMask(mask: FloatArray, w: Int, h: Int, mirrored: Boolean) {
+        val previous = maskSmoothed
+        val smooth = if (previous != null && previous.size == mask.size && mirrored == maskMirrored) {
+            FloatArray(mask.size) { i -> previous[i] * 0.35f + mask[i] * 0.65f }
+        } else mask
+        maskSmoothed = smooth
+        var covered = 0
+        val bytes = ByteBuffer.allocateDirect(w * h)
+        for (v in smooth) {
+            if (v > 0.5f) covered++
+            bytes.put((v.coerceIn(0f, 1f) * 255f + 0.5f).toInt().toByte())
+        }
+        bytes.position(0)
+        portraitSubject = covered.toFloat() / smooth.size
+        makeCurrent(pbuffer)
+        ensureMaskTexture()
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTexture)
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
+        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE, w, h, 0,
+            GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, bytes)
+        maskMirrored = mirrored
+        maskReady = true
+    }
+
+    /** Forget the last mask (camera switched), so a stale outline never blurs the new picture. */
+    fun resetPortraitMask() {
+        executor.execute { maskReady = false; maskSmoothed = null; portraitSubject = 0f }
+    }
+
+    // endregion
 
     /**
      * MegaCam Lab: a liquid-glass pill burned into the recording (bottom centre), e.g. "Galaxy A36 · 1080p · 30 fps
@@ -669,6 +881,7 @@ class ZoomBlurProcessor : SurfaceProcessor {
         mainProgram = buildProgram(VERTEX_SHADER, CAMERA_SHADER)
         copyProgram = buildProgram(VERTEX_SHADER, COPY_SHADER)
         glassProgram = buildProgram(VERTEX_SHADER, GLASS_PILL_SHADER)   // optional: 0 just means no watermark
+        portraitProgram = buildProgram(VERTEX_SHADER, PORTRAIT_SHADER)  // optional: 0 just means no portrait blur
         val ids = IntArray(1)
         GLES20.glGenTextures(1, ids, 0)
         dummyTexture = ids[0]
@@ -946,6 +1159,58 @@ void main() {
         c = mix(c, texture2D(uHistory, vUv).rgb, uHistoryMix);
     }
     gl_FragColor = vec4(c, 1.0);
+}
+"""
+
+        const val SUBJECT_DEPTH = 0.15f
+
+        const val PORTRAIT_SHADER = """
+precision highp float;
+varying vec2 vUv;
+uniform sampler2D uImage;      // this frame, sharp
+uniform sampler2D uSmall;      // the same, quarter size (each tap then covers a patch, so discs stay smooth)
+uniform sampler2D uMask;       // person mask, 0..1
+uniform vec2 uPixel;
+uniform float uMaxRadius;      // px, largest blur disc
+uniform float uFocus;          // depth in focus, 0.15 = the person
+uniform float uMaskOn;
+uniform float uMaskFlip;
+uniform float uRot;
+float upAt(vec2 uv) {
+    if (uRot > 1.5) return 1.0 - uv.y;
+    if (uRot > 0.5) return 1.0 - uv.x;
+    if (uRot < -0.5) return uv.x;
+    return uv.y;
+}
+float depthAt(vec2 uv) {
+    float bg = 0.62 + 0.38 * smoothstep(0.0, 1.0, upAt(uv));
+    vec2 m = uv;
+    if (uMaskFlip > 0.5) m.x = 1.0 - m.x;
+    float person = uMaskOn > 0.5 ? smoothstep(0.3, 0.7, texture2D(uMask, m).r) : 0.0;
+    return mix(bg, 0.15, person);
+}
+float cocAt(vec2 uv) { return clamp(abs(depthAt(uv) - uFocus) * 1.6, 0.0, 1.0) * uMaxRadius; }
+void main() {
+    vec4 sharp = texture2D(uImage, vUv);
+    float r0 = cocAt(vUv);
+    if (r0 < 0.75) { gl_FragColor = sharp; return; }
+    vec3 acc = vec3(0.0);
+    float total = 0.0;
+    for (int i = 0; i < 36; i++) {
+        float fi = float(i) + 0.5;
+        float r = sqrt(fi / 36.0) * r0;
+        float a = fi * 2.39996323;
+        vec2 uv = vUv + vec2(cos(a), sin(a)) * r * uPixel;
+        vec3 c = texture2D(uSmall, uv).rgb;
+        // A sample only lands here if its own blur disc is big enough to reach (no sharp-edge halos).
+        float w = clamp(cocAt(uv) - r + 1.5, 0.0, 1.0);
+        float l = dot(c, vec3(0.299, 0.587, 0.114));
+        w *= 1.0 + 5.0 * smoothstep(0.72, 1.0, l);   // highlights bloom into bokeh
+        acc += c * w;
+        total += w;
+    }
+    vec3 blurred = total > 0.001 ? acc / total : sharp.rgb;
+    gl_FragColor = vec4(mix(sharp.rgb, blurred, smoothstep(0.75, 3.0, r0)), 1.0);
 }
 """
 

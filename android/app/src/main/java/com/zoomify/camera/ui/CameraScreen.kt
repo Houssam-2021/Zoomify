@@ -43,10 +43,13 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -506,6 +509,79 @@ private fun LutStrip(controller: CameraController) {
     }
 }
 
+/** Lab Portrait: Auto / Manual focus, the focus slider (Manual) and the blur strength as an aperture. */
+@Composable
+private fun PortraitPanel(controller: CameraController) {
+    var subject by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(Unit) {
+        while (true) { subject = controller.portraitSubjectShare(); delay(400) }
+    }
+    val sliderColors = SliderDefaults.colors(
+        thumbColor = Accent, activeTrackColor = Accent, inactiveTrackColor = Color.White.copy(alpha = 0.22f),
+    )
+    @Composable
+    fun Chip(label: String, selected: Boolean, onClick: () -> Unit) {
+        Text(
+            label,
+            color = if (selected) Color.Black else Color.White,
+            fontSize = 11.sp,
+            letterSpacing = 1.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier
+                .clip(RoundedCornerShape(50))
+                .background(if (selected) Accent else Color.White.copy(alpha = 0.12f))
+                .clickable(onClick = onClick)
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+        )
+    }
+    @Composable
+    fun Label(left: String, right: String) {
+        Row(Modifier.fillMaxWidth().padding(top = 6.dp)) {
+            Text(left, color = Color.White.copy(alpha = 0.7f), fontSize = 10.sp, letterSpacing = 1.4.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.weight(1f))
+            Text(right, color = Accent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+        }
+    }
+    Column(
+        Modifier
+            .widthIn(max = 400.dp)
+            .fillMaxWidth()
+            .padding(top = 8.dp)
+            .clip(RoundedCornerShape(18.dp))
+            .background(Color.Black.copy(alpha = 0.5f))
+            .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(18.dp))
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Chip("AUTO", controller.portraitAuto) { controller.choosePortraitAuto(true) }
+            Spacer(Modifier.width(8.dp))
+            Chip("MANUAL", !controller.portraitAuto) { controller.choosePortraitAuto(false) }
+            Spacer(Modifier.weight(1f))
+            Text(
+                when {
+                    subject >= 0.008f -> "Person found"
+                    controller.portraitAuto -> "No person · Auto blurs behind people"
+                    else -> "No person found"
+                },
+                color = Color.White.copy(alpha = 0.6f),
+                fontSize = 10.sp,
+            )
+        }
+        if (!controller.portraitAuto) {
+            Label("FOCUS", when {
+                controller.portraitFocus < 0.15f -> "Person"
+                controller.portraitFocus > 0.85f -> "Background"
+                else -> "In between"
+            })
+            Slider(controller.portraitFocus, controller::choosePortraitFocus, colors = sliderColors,
+                modifier = Modifier.height(30.dp))
+        }
+        Label("BLUR", controller.portraitAperture())
+        Slider(controller.portraitStrength, controller::choosePortraitStrength, colors = sliderColors,
+            modifier = Modifier.height(30.dp))
+    }
+}
+
 @Composable
 private fun BottomUi(controller: CameraController, compact: Boolean, glass: LiquidGlass, onGallery: () -> Unit) {
     var lutStrip by remember { mutableStateOf(false) }
@@ -518,15 +594,23 @@ private fun BottomUi(controller: CameraController, compact: Boolean, glass: Liqu
         // The LUT strip floats above the zoom bar instead of pushing it, so the bar (and its glass) never moves.
         Box(contentAlignment = Alignment.BottomCenter) {
             ZoomBlock(controller.zoomUi, compact, glass, onZoom = controller::setZoom, onPreset = controller::selectPreset)
-            if (BuildConfig.LAB && lutStrip) {
+            val portraitPanel = BuildConfig.LAB && controller.portraitOn && controller.mode != CaptureMode.LIVE
+            if (BuildConfig.LAB && (lutStrip || portraitPanel)) {
                 Box(Modifier.layout { measurable, constraints ->
                     val placeable = measurable.measure(constraints.copy(minHeight = 0, maxHeight = Constraints.Infinity))
                     layout(placeable.width, 0) { placeable.place(0, -placeable.height) }
-                }) { LutStrip(controller) }
+                }) {
+                    Column {
+                        if (lutStrip) LutStrip(controller)
+                        if (portraitPanel) PortraitPanel(controller)
+                    }
+                }
             }
         }
         Row(
-            Modifier.padding(top = if (compact) 4.dp else 8.dp, bottom = if (compact) 12.dp else 22.dp),
+            Modifier
+                .then(if (BuildConfig.LAB) Modifier.horizontalScroll(androidx.compose.foundation.rememberScrollState()) else Modifier)
+                .padding(top = if (compact) 4.dp else 8.dp, bottom = if (compact) 12.dp else 22.dp),
             horizontalArrangement = Arrangement.spacedBy(if (BuildConfig.LAB) 6.dp else 35.dp),
         ) {
             // LIVE (Live Photo) is a MegaCam Lab mode for now.
@@ -552,6 +636,17 @@ private fun BottomUi(controller: CameraController, compact: Boolean, glass: Liqu
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier
                         .clickable { lutStrip = !lutStrip }
+                        .padding(horizontal = 5.dp, vertical = 7.dp),
+                )
+                // PORTRAIT: lens blur behind people (PHOTO and VIDEO); its sliders float above the zoom dial.
+                Text(
+                    "PORTRAIT",
+                    color = if (controller.portraitOn && controller.mode != CaptureMode.LIVE) Accent else Color.White.copy(alpha = 0.55f),
+                    fontSize = 12.sp,
+                    letterSpacing = 1.2.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .clickable { controller.togglePortrait() }
                         .padding(horizontal = 5.dp, vertical = 7.dp),
                 )
                 // HORIZON: keeps the picture level in every mode (video: stabilization's horizon lock).

@@ -443,6 +443,7 @@ object MediaStoreHelper {
     fun saveProcessedJpeg(
         context: Context, source: File, zoom: Float, look: ColorLook, lut: Lut?, name: String,
         levelRadians: Float = 0f, cleanColourNoise: Boolean = false, keepCropResolution: Boolean = false,
+        portrait: PortraitSettings? = null,
     ): Pair<Uri, String>? {
         val options = BitmapFactory.Options().apply { inMutable = true }
         @Suppress("DEPRECATION")
@@ -467,6 +468,20 @@ object MediaStoreHelper {
             bitmap = copy
         }
         if (cleanColourNoise) ChromaDenoise.apply(bitmap)   // before the look, which would amplify it
+        if (portrait != null) {
+            // Lab Portrait: the same lens blur as the preview, worked out on the full photo.
+            val segmenter = SegmenterFactory.create(stream = false)
+            if (segmenter != null) {
+                try {
+                    val orientation = runCatching { ExifInterface(source.absolutePath).rotationDegrees }.getOrDefault(0)
+                    PortraitPhoto.apply(bitmap, orientation, segmenter, portrait.auto, portrait.focus, portrait.strength)
+                } catch (e: Throwable) {
+                    android.util.Log.w("Zoomify", "Portrait photo failed; saving without it", e)
+                } finally {
+                    segmenter.close()
+                }
+            }
+        }
         if (levelRadians != 0f) {
             // Horizon lock for photos: rotate the picture level, cropped just enough to hide the corners.
             val w = bitmap.width

@@ -98,6 +98,9 @@ dependencies {
     implementation("androidx.exifinterface:exifinterface:1.3.7")
     // Not used directly: pins the fragment library some dependencies pull in at 1.1.0, which Play flags as outdated.
     implementation("androidx.fragment:fragment:1.8.5")
+    // MegaCam Lab only: on-device person segmentation for Portrait (the model ships inside the Lab APK; the Play
+    // build doesn't include it).
+    "labImplementation"("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
 
     testImplementation("junit:junit:4.13.2")
 }
