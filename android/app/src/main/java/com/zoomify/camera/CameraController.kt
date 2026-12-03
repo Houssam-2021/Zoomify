@@ -1316,7 +1316,7 @@ class CameraController(private val activity: ComponentActivity) {
         if (mode == CaptureMode.LIVE) { toast = "Portrait works in PHOTO and VIDEO"; return }
         if (isRecording) return
         portraitOn = !portraitOn
-        if (portraitOn && liveSegmenter == null) liveSegmenter = SegmenterFactory.create(stream = true)
+        if (portraitOn && liveSegmenter == null) liveSegmenter = SegmenterFactory.create(activity, stream = true)
         if (portraitOn && liveSegmenter == null) {
             portraitOn = false
             toast = "Portrait needs MegaCam Lab"
@@ -1325,7 +1325,7 @@ class CameraController(private val activity: ComponentActivity) {
         applyPortrait()
         // Video needs the recording routed through the GPU (rebind); photo only changes the preview.
         if (mode == CaptureMode.VIDEO) bind(keepZoom = true)
-        toast = if (portraitOn) "Portrait on · Auto focuses on people" else "Portrait off"
+        toast = if (portraitOn) "Portrait on · Auto keeps the subject sharp" else "Portrait off"
     }
 
     fun choosePortraitAuto(auto: Boolean) { portraitAuto = auto; applyPortrait() }

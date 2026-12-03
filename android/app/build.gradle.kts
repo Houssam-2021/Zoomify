@@ -101,6 +101,8 @@ dependencies {
     // MegaCam Lab only: on-device person segmentation for Portrait (the model ships inside the Lab APK; the Play
     // build doesn't include it).
     "labImplementation"("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
+    // ...and any main subject (pets, objects); this model is fetched by Google Play services on first use.
+    "labImplementation"("com.google.android.gms:play-services-mlkit-subject-segmentation:16.0.0-beta1")
 
     testImplementation("junit:junit:4.13.2")
 }

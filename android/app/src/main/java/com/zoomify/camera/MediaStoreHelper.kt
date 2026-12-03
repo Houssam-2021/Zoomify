@@ -470,7 +470,7 @@ object MediaStoreHelper {
         if (cleanColourNoise) ChromaDenoise.apply(bitmap)   // before the look, which would amplify it
         if (portrait != null) {
             // Lab Portrait: the same lens blur as the preview, worked out on the full photo.
-            val segmenter = SegmenterFactory.create(stream = false)
+            val segmenter = SegmenterFactory.create(context, stream = false)
             if (segmenter != null) {
                 try {
                     val orientation = runCatching { ExifInterface(source.absolutePath).rotationDegrees }.getOrDefault(0)

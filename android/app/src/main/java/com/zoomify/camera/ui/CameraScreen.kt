@@ -559,9 +559,9 @@ private fun PortraitPanel(controller: CameraController) {
             Spacer(Modifier.weight(1f))
             Text(
                 when {
-                    subject >= 0.008f -> "Person found"
-                    controller.portraitAuto -> "No person · Auto blurs behind people"
-                    else -> "No person found"
+                    subject >= 0.008f -> "Subject found"
+                    controller.portraitAuto -> "No subject yet · point at a person or object"
+                    else -> "No subject found"
                 },
                 color = Color.White.copy(alpha = 0.6f),
                 fontSize = 10.sp,
@@ -569,7 +569,7 @@ private fun PortraitPanel(controller: CameraController) {
         }
         if (!controller.portraitAuto) {
             Label("FOCUS", when {
-                controller.portraitFocus < 0.15f -> "Person"
+                controller.portraitFocus < 0.15f -> "Subject"
                 controller.portraitFocus > 0.85f -> "Background"
                 else -> "In between"
             })

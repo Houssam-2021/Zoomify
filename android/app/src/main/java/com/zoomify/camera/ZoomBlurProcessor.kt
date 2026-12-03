@@ -63,6 +63,8 @@ class ZoomBlurProcessor : SurfaceProcessor {
     private var copyProgram = 0
     private var glassProgram = 0
     private var portraitProgram = 0
+    private var portraitCocProgram = 0
+    private var portraitPremulProgram = 0
     private var dummyTexture = 0
     private var lutTexture = 0
     private var lutSize = 0
@@ -86,9 +88,10 @@ class ZoomBlurProcessor : SurfaceProcessor {
         var index = 0
         var historyReady = false
         var hasHistory = false
-        // Portrait: [0] full-size frame (video outputs only), [1] half and [2] quarter size for the lens blur.
-        val portraitFbos = IntArray(3)
-        val portraitTextures = IntArray(3)
+        // Portrait: [0] full-size frame (video outputs only), [1] half-size colour weighted by its blur,
+        // [2] the same at quarter size, [3] half-size blur map (edge-refined).
+        val portraitFbos = IntArray(4)
+        val portraitTextures = IntArray(4)
         var hasPortrait = false
     }
 
@@ -356,8 +359,8 @@ class ZoomBlurProcessor : SurfaceProcessor {
                 GLES20.glDeleteTextures(2, target.textures, 0)
             }
             if (target.hasPortrait) {
-                GLES20.glDeleteFramebuffers(3, target.portraitFbos, 0)
-                GLES20.glDeleteTextures(3, target.portraitTextures, 0)
+                GLES20.glDeleteFramebuffers(4, target.portraitFbos, 0)
+                GLES20.glDeleteTextures(4, target.portraitTextures, 0)
             }
             EGL14.eglDestroySurface(display, target.surface)
         }
@@ -566,6 +569,8 @@ class ZoomBlurProcessor : SurfaceProcessor {
         private set
 
     private var maskTexture = 0
+    private var maskWidth = 1
+    private var maskHeight = 1
     private var maskReady = false
     private var maskMirrored = false
     private var segmentBusy = false
@@ -607,11 +612,12 @@ class ZoomBlurProcessor : SurfaceProcessor {
 
     private fun ensurePortraitBuffers(target: Target) {
         if (target.hasPortrait) return
-        GLES20.glGenTextures(3, target.portraitTextures, 0)
-        GLES20.glGenFramebuffers(3, target.portraitFbos, 0)
+        GLES20.glGenTextures(4, target.portraitTextures, 0)
+        GLES20.glGenFramebuffers(4, target.portraitFbos, 0)
         newColorTarget(target.portraitFbos, target.portraitTextures, 0, target.width, target.height)
         newColorTarget(target.portraitFbos, target.portraitTextures, 1, maxOf(1, target.width / 2), maxOf(1, target.height / 2))
         newColorTarget(target.portraitFbos, target.portraitTextures, 2, maxOf(1, target.width / 4), maxOf(1, target.height / 4))
+        newColorTarget(target.portraitFbos, target.portraitTextures, 3, maxOf(1, target.width / 2), maxOf(1, target.height / 2))
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         target.hasPortrait = true
     }
@@ -638,17 +644,57 @@ class ZoomBlurProcessor : SurfaceProcessor {
         setTextureParameters(GLES20.GL_TEXTURE_2D)
     }
 
-    /** Draws [source] (this frame, sharp) to the bound window through the lens blur. Leaves framebuffer 0 bound. */
+    /**
+     * Draws [source] (this frame, sharp) to the bound window through the lens blur. Leaves framebuffer 0 bound.
+     *  1. Blur map (half size): the subject mask snapped to the picture's own edges (colour-guided), turned into
+     *     a blur radius per pixel.
+     *  2. Colour weighted by that blur (half, then quarter size): sharp, in-focus pixels weigh ~nothing, so the
+     *     subject's colours never leak into the blur around it (no halo).
+     *  3. The lens blur itself, gathered from (2), blended over the sharp frame by (1).
+     */
     private fun drawPortrait(target: Target, source: Int, mirrored: Boolean) {
         ensurePortraitBuffers(target)
         ensureMaskTexture()
         val hw = maxOf(1, target.width / 2); val hh = maxOf(1, target.height / 2)
         val qw = maxOf(1, target.width / 4); val qh = maxOf(1, target.height / 4)
-        copyInto(target.portraitFbos[1], hw, hh, source)
+        val maxRadius = shownStrength * 0.035f * minOf(target.width, target.height)
+
+        // 1. Blur map.
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, target.portraitFbos[3])
+        GLES20.glViewport(0, 0, hw, hh)
+        var p = portraitCocProgram
+        GLES20.glUseProgram(p)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, source)
+        GLES20.glUniform1i(uniform(p, "uImage"), 0)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTexture)
+        GLES20.glUniform1i(uniform(p, "uMask"), 1)
+        GLES20.glUniform2f(uniform(p, "uMaskTexel"), 1f / maxOf(1, maskWidth), 1f / maxOf(1, maskHeight))
+        GLES20.glUniform1f(uniform(p, "uFocus"), shownFocus)
+        GLES20.glUniform1f(uniform(p, "uMaskOn"), if (maskReady) 1f else 0f)
+        GLES20.glUniform1f(uniform(p, "uMaskFlip"), if (maskReady && mirrored != maskMirrored) 1f else 0f)
+        GLES20.glUniform1f(uniform(p, "uRot"), portraitRotation.toFloat())
+        drawQuad(p)
+
+        // 2. Blur-weighted colour, half then quarter size.
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, target.portraitFbos[1])
+        GLES20.glViewport(0, 0, hw, hh)
+        p = portraitPremulProgram
+        GLES20.glUseProgram(p)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, source)
+        GLES20.glUniform1i(uniform(p, "uImage"), 0)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, target.portraitTextures[3])
+        GLES20.glUniform1i(uniform(p, "uCoc"), 1)
+        drawQuad(p)
         copyInto(target.portraitFbos[2], qw, qh, target.portraitTextures[1])
+
+        // 3. Lens blur to the window.
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         GLES20.glViewport(0, 0, target.width, target.height)
-        val p = portraitProgram
+        p = portraitProgram
         GLES20.glUseProgram(p)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, source)
@@ -657,14 +703,10 @@ class ZoomBlurProcessor : SurfaceProcessor {
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, target.portraitTextures[2])
         GLES20.glUniform1i(uniform(p, "uSmall"), 1)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTexture)
-        GLES20.glUniform1i(uniform(p, "uMask"), 2)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, target.portraitTextures[3])
+        GLES20.glUniform1i(uniform(p, "uCoc"), 2)
         GLES20.glUniform2f(uniform(p, "uPixel"), 1f / target.width, 1f / target.height)
-        GLES20.glUniform1f(uniform(p, "uMaxRadius"), shownStrength * 0.035f * minOf(target.width, target.height))
-        GLES20.glUniform1f(uniform(p, "uFocus"), shownFocus)
-        GLES20.glUniform1f(uniform(p, "uMaskOn"), if (maskReady) 1f else 0f)
-        GLES20.glUniform1f(uniform(p, "uMaskFlip"), if (maskReady && mirrored != maskMirrored) 1f else 0f)
-        GLES20.glUniform1f(uniform(p, "uRot"), portraitRotation.toFloat())
+        GLES20.glUniform1f(uniform(p, "uMaxRadius"), maxRadius)
         drawQuad(p)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
     }
@@ -719,6 +761,8 @@ class ZoomBlurProcessor : SurfaceProcessor {
         GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE, w, h, 0,
             GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, bytes)
         maskMirrored = mirrored
+        maskWidth = w
+        maskHeight = h
         maskReady = true
     }
 
@@ -882,6 +926,9 @@ class ZoomBlurProcessor : SurfaceProcessor {
         copyProgram = buildProgram(VERTEX_SHADER, COPY_SHADER)
         glassProgram = buildProgram(VERTEX_SHADER, GLASS_PILL_SHADER)   // optional: 0 just means no watermark
         portraitProgram = buildProgram(VERTEX_SHADER, PORTRAIT_SHADER)  // optional: 0 just means no portrait blur
+        portraitCocProgram = buildProgram(VERTEX_SHADER, PORTRAIT_COC_SHADER)
+        portraitPremulProgram = buildProgram(VERTEX_SHADER, PORTRAIT_PREMUL_SHADER)
+        if (portraitCocProgram == 0 || portraitPremulProgram == 0) portraitProgram = 0
         val ids = IntArray(1)
         GLES20.glGenTextures(1, ids, 0)
         dummyTexture = ids[0]
@@ -1164,15 +1211,14 @@ void main() {
 
         const val SUBJECT_DEPTH = 0.15f
 
-        const val PORTRAIT_SHADER = """
+        /** Half size: per-pixel blur radius (0..1 of the largest), from the edge-refined subject mask. */
+        const val PORTRAIT_COC_SHADER = """
 precision highp float;
 varying vec2 vUv;
-uniform sampler2D uImage;      // this frame, sharp
-uniform sampler2D uSmall;      // the same, quarter size (each tap then covers a patch, so discs stay smooth)
-uniform sampler2D uMask;       // person mask, 0..1
-uniform vec2 uPixel;
-uniform float uMaxRadius;      // px, largest blur disc
-uniform float uFocus;          // depth in focus, 0.15 = the person
+uniform sampler2D uImage;      // the sharp frame (guides the mask onto real edges)
+uniform sampler2D uMask;       // subject mask, low resolution
+uniform vec2 uMaskTexel;
+uniform float uFocus;          // depth in focus, 0.15 = the subject
 uniform float uMaskOn;
 uniform float uMaskFlip;
 uniform float uRot;
@@ -1182,17 +1228,58 @@ float upAt(vec2 uv) {
     if (uRot < -0.5) return uv.x;
     return uv.y;
 }
-float depthAt(vec2 uv) {
-    float bg = 0.62 + 0.38 * smoothstep(0.0, 1.0, upAt(uv));
-    vec2 m = uv;
-    if (uMaskFlip > 0.5) m.x = 1.0 - m.x;
-    float person = uMaskOn > 0.5 ? smoothstep(0.3, 0.7, texture2D(uMask, m).r) : 0.0;
-    return mix(bg, 0.15, person);
+void main() {
+    float subject = 0.0;
+    if (uMaskOn > 0.5) {
+        // Joint bilateral: neighbouring mask texels count more when their colour matches this pixel's, so the
+        // soft low-resolution outline snaps to the real edge (hair, shoulders, fingers, object edges).
+        vec3 c0 = texture2D(uImage, vUv).rgb;
+        float acc = 0.0;
+        float total = 0.0;
+        for (int j = -2; j <= 2; j++) {
+            for (int i = -2; i <= 2; i++) {
+                vec2 o = vec2(float(i), float(j)) * uMaskTexel * 0.75;
+                vec2 uv = vUv + o;
+                vec2 m = uv;
+                if (uMaskFlip > 0.5) m.x = 1.0 - m.x;
+                vec3 d = texture2D(uImage, uv).rgb - c0;
+                float w = exp(-dot(d, d) * 60.0) * exp(-float(i * i + j * j) * 0.25);
+                acc += texture2D(uMask, m).r * w;
+                total += w;
+            }
+        }
+        subject = smoothstep(0.38, 0.62, acc / max(total, 1e-4));
+    }
+    float t = clamp(upAt(vUv), 0.0, 1.0);
+    float bg = 0.62 + 0.38 * t * t * (3.0 - 2.0 * t);
+    float depth = mix(bg, 0.15, subject);
+    gl_FragColor = vec4(vec3(clamp(abs(depth - uFocus) * 1.6, 0.0, 1.0)), 1.0);
 }
-float cocAt(vec2 uv) { return clamp(abs(depthAt(uv) - uFocus) * 1.6, 0.0, 1.0) * uMaxRadius; }
+"""
+
+        /** Half size: colour premultiplied by how blurred the pixel is (in-focus pixels don't spread). */
+        const val PORTRAIT_PREMUL_SHADER = """
+precision mediump float;
+varying vec2 vUv;
+uniform sampler2D uImage;
+uniform sampler2D uCoc;
+void main() {
+    float a = max(smoothstep(0.0, 0.2, texture2D(uCoc, vUv).r), 0.004);
+    gl_FragColor = vec4(texture2D(uImage, vUv).rgb * a, a);
+}
+"""
+
+        const val PORTRAIT_SHADER = """
+precision highp float;
+varying vec2 vUv;
+uniform sampler2D uImage;      // this frame, sharp
+uniform sampler2D uSmall;      // quarter size, colour premultiplied by blur
+uniform sampler2D uCoc;        // blur map
+uniform vec2 uPixel;
+uniform float uMaxRadius;      // px, largest blur disc
 void main() {
     vec4 sharp = texture2D(uImage, vUv);
-    float r0 = cocAt(vUv);
+    float r0 = texture2D(uCoc, vUv).r * uMaxRadius;
     if (r0 < 0.75) { gl_FragColor = sharp; return; }
     vec3 acc = vec3(0.0);
     float total = 0.0;
@@ -1201,15 +1288,16 @@ void main() {
         float r = sqrt(fi / 36.0) * r0;
         float a = fi * 2.39996323;
         vec2 uv = vUv + vec2(cos(a), sin(a)) * r * uPixel;
-        vec3 c = texture2D(uSmall, uv).rgb;
-        // A sample only lands here if its own blur disc is big enough to reach (no sharp-edge halos).
-        float w = clamp(cocAt(uv) - r + 1.5, 0.0, 1.0);
+        vec4 s = texture2D(uSmall, uv);
+        // A sample only lands here if its own blur disc is big enough to reach.
+        float w = clamp(texture2D(uCoc, uv).r * uMaxRadius - r + 1.5, 0.0, 1.0);
+        vec3 c = s.rgb / max(s.a, 0.004);
         float l = dot(c, vec3(0.299, 0.587, 0.114));
         w *= 1.0 + 5.0 * smoothstep(0.72, 1.0, l);   // highlights bloom into bokeh
-        acc += c * w;
-        total += w;
+        acc += s.rgb * w;
+        total += s.a * w;
     }
-    vec3 blurred = total > 0.001 ? acc / total : sharp.rgb;
+    vec3 blurred = total > 0.01 ? acc / total : sharp.rgb;
     gl_FragColor = vec4(mix(sharp.rgb, blurred, smoothstep(0.75, 3.0, r0)), 1.0);
 }
 """
