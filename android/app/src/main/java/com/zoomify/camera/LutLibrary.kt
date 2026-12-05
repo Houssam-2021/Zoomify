@@ -69,6 +69,14 @@ object LutLibrary {
     /** Saves a LUT's .cube to Downloads/Zoomify, e.g. the Log LUT for grading in Resolve or Premiere. */
     fun exportToDownloads(context: Context, id: String): Boolean = try {
         val bytes = context.assets.open("luts/$id.cube").readBytes()
+        if (android.os.Build.VERSION.SDK_INT < 29) {
+            // Android 7–9 (MegaCam Lab only): no Downloads collection, write the file straight to Download/MegaCam.
+            @Suppress("DEPRECATION")
+            val dir = java.io.File(android.os.Environment.getExternalStoragePublicDirectory(
+                android.os.Environment.DIRECTORY_DOWNLOADS), "MegaCam").apply { mkdirs() }
+            java.io.File(dir, "$id.cube").writeBytes(bytes)
+            return true
+        }
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, "$id.cube")
             put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")

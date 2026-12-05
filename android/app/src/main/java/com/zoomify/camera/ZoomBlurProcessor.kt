@@ -804,8 +804,9 @@ class ZoomBlurProcessor : SurfaceProcessor {
             val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
                 color = android.graphics.Color.argb(235, 255, 255, 255)   // a touch of transparency
                 textSize = font
-                typeface = android.graphics.Typeface.create(
+                typeface = if (android.os.Build.VERSION.SDK_INT >= 28) android.graphics.Typeface.create(
                     android.graphics.Typeface.create("sans-serif", android.graphics.Typeface.NORMAL), 600, false)
+                else android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
                 letterSpacing = 0.06f
                 setShadowLayer(7f * scale, 0f, 1.5f * scale, android.graphics.Color.argb(140, 0, 0, 0))
             }

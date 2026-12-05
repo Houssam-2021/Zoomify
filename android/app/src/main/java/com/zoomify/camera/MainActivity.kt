@@ -38,7 +38,12 @@ class MainActivity : ComponentActivity() {
         }
 
         controller = CameraController(this)
-        val permissions = arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
+        // Android 7–9 (MegaCam Lab only) also needs storage access to save into DCIM/MegaCam.
+        val permissions = if (android.os.Build.VERSION.SDK_INT < 29) {
+            arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        } else {
+            arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
+        }
 
         setContent {
             var cameraGranted by remember { mutableStateOf(isGranted(Manifest.permission.CAMERA)) }
@@ -48,7 +53,7 @@ class MainActivity : ComponentActivity() {
                 asked = true
             }
             LaunchedEffect(Unit) {
-                if (!cameraGranted || !isGranted(Manifest.permission.RECORD_AUDIO)) launcher.launch(permissions)
+                if (permissions.any { !isGranted(it) }) launcher.launch(permissions)
             }
             LaunchedEffect(cameraGranted) {
                 if (cameraGranted) controller.start()

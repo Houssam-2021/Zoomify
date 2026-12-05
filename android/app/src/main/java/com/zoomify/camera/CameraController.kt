@@ -346,6 +346,7 @@ class CameraController(private val activity: ComponentActivity) {
         override fun onCaptureProgressed(
             session: CameraCaptureSession, request: CaptureRequest, partialResult: CaptureResult,
         ) {
+            if (android.os.Build.VERSION.SDK_INT < 30) return
             val ratio = partialResult.get(CaptureResult.CONTROL_ZOOM_RATIO) ?: return
             val ts = partialResult.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
             processor.recordAppliedZoom(ts, ratio)
@@ -359,7 +360,7 @@ class CameraController(private val activity: ComponentActivity) {
             result.get(CaptureResult.SENSOR_FRAME_DURATION)?.let { resultFrameDurationNs = it }
             result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { resultExposureNs = it; gyroStab.exposureNs = it }
             result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)?.let { gyroStab.rollingShutterSkewNs = it }
-            result.get(CaptureResult.CONTROL_ZOOM_RATIO)?.let { ratio ->
+            (if (android.os.Build.VERSION.SDK_INT >= 30) result.get(CaptureResult.CONTROL_ZOOM_RATIO) else null)?.let { ratio ->
                 gyroStab.zoomRatio = ratio
                 resultZoomRatio = ratio
                 result.get(CaptureResult.SENSOR_TIMESTAMP)?.let { processor.recordAppliedZoom(it, ratio) }
@@ -956,7 +957,9 @@ class CameraController(private val activity: ComponentActivity) {
     private fun findSeparateLenses(provider: ProcessCameraProvider, main: CameraInfo) {
         val mainC2 = Camera2CameraInfo.from(main)
         val mainId = mainC2.cameraId
-        val mainMin = mainC2.getCameraCharacteristic(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.lower ?: 1f
+        val mainMin = if (android.os.Build.VERSION.SDK_INT >= 30) {
+            mainC2.getCameraCharacteristic(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.lower ?: 1f
+        } else 1f
         val mainMetric = fovMetric(main)
         if (mainMetric == null) {
             separateLenses = emptyList()
@@ -968,7 +971,10 @@ class CameraController(private val activity: ComponentActivity) {
         val fusedTele = mutableListOf<Float>()
         try {
             val manager = activity.getSystemService(android.hardware.camera2.CameraManager::class.java)
-            for (id in manager.getCameraCharacteristics(mainId).physicalCameraIds) {
+            val physicalIds = if (android.os.Build.VERSION.SDK_INT >= 28) {
+                manager.getCameraCharacteristics(mainId).physicalCameraIds
+            } else emptySet<String>()
+            for (id in physicalIds) {
                 val ratio = (fovMetric(manager.getCameraCharacteristics(id)) ?: continue) / mainMetric
                 if (ratio > 1.6f) fusedTele += ratio
             }
@@ -993,7 +999,7 @@ class CameraController(private val activity: ComponentActivity) {
         separateLenses = listOfNotNull(ultraWide) + teles.sortedBy { it.ratio }
         lensLayoutText = buildString {
             append("main camera $mainId (zoom from ${"%.2f".format(Locale.US, mainMin)}×)")
-            val physical = runCatching {
+            val physical = if (android.os.Build.VERSION.SDK_INT < 28) emptySet<String>() else runCatching {
                 activity.getSystemService(android.hardware.camera2.CameraManager::class.java)
                     .getCameraCharacteristics(mainId).physicalCameraIds
             }.getOrNull().orEmpty()
@@ -1385,7 +1391,7 @@ class CameraController(private val activity: ComponentActivity) {
     /** The pill's text for this recording: phone name, the resolution really recorded, frame rate, MegaCam. */
     private fun watermarkTextNow(): String? {
         if (!BuildConfig.LAB || !watermarkOn) return null
-        val device = runCatching {
+        val device = if (android.os.Build.VERSION.SDK_INT < 25) null else runCatching {
             android.provider.Settings.Global.getString(activity.contentResolver, android.provider.Settings.Global.DEVICE_NAME)
         }.getOrNull()?.takeIf { it.isNotBlank() } ?: android.os.Build.MODEL
         val size = videoCapture?.resolutionInfo?.resolution
@@ -1627,13 +1633,21 @@ class CameraController(private val activity: ComponentActivity) {
         if (previous <= 0f) return
         val lo = min(previous, zoom); val hi = max(previous, zoom)
         if (zoomUi.presets.any { it > lo && it <= hi }) {
-            try { vibrator?.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK)) } catch (e: Exception) { }
+            try {
+                if (android.os.Build.VERSION.SDK_INT >= 29) {
+                    vibrator?.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK))
+                } else buzz(8)
+            } catch (e: Exception) { }
         }
     }
 
     private fun buzz(ms: Long) {
         try {
-            vibrator?.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
+            if (android.os.Build.VERSION.SDK_INT >= 26) {
+                vibrator?.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
+            } else {
+                @Suppress("DEPRECATION") vibrator?.vibrate(ms)
+            }
         } catch (e: Exception) {
             // Haptics are optional.
         }

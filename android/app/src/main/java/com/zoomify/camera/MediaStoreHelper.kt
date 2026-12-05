@@ -12,6 +12,8 @@ import android.graphics.BitmapFactory
 import android.graphics.BitmapRegionDecoder
 import android.graphics.Rect
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
 import android.provider.MediaStore
 import android.util.Size
 import androidx.camera.core.ImageCapture
@@ -24,13 +26,43 @@ import java.nio.ByteBuffer
 object MediaStoreHelper {
     private const val FOLDER = "DCIM/MegaCam"
 
+    /**
+     * Where a new gallery item goes. Android 10+: RELATIVE_PATH (+ IS_PENDING while it is written).
+     * Android 7–9 (MegaCam Lab only): those columns don't exist, so the file's full path goes in DATA.
+     */
+    internal fun ContentValues.putLocation(folder: String, name: String, mimeType: String, pending: Boolean) {
+        if (Build.VERSION.SDK_INT >= 29) {
+            put(MediaStore.MediaColumns.RELATIVE_PATH, folder)
+            if (pending) put(MediaStore.MediaColumns.IS_PENDING, 1)
+        } else {
+            val ext = when (mimeType) {
+                "video/mp4" -> ".mp4"
+                "image/jpeg" -> ".jpg"
+                "image/x-adobe-dng" -> ".dng"
+                else -> ""
+            }
+            @Suppress("DEPRECATION")
+            val dir = File(Environment.getExternalStorageDirectory(), folder).apply { mkdirs() }
+            val fileName = if (ext.isNotEmpty() && !name.endsWith(ext, ignoreCase = true)) name + ext else name
+            @Suppress("DEPRECATION")
+            put(MediaStore.MediaColumns.DATA, File(dir, fileName).absolutePath)
+        }
+    }
+
+    /** Clears IS_PENDING on Android 10+, so the item shows in the gallery; nothing to do before that. */
+    internal fun publish(resolver: android.content.ContentResolver, uri: Uri) {
+        if (Build.VERSION.SDK_INT >= 29) {
+            publish(resolver, uri)
+        }
+    }
+
     fun imageOutputOptions(
         context: Context, name: String, mimeType: String, metadata: ImageCapture.Metadata,
     ): ImageCapture.OutputFileOptions {
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, name)
             put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
-            put(MediaStore.MediaColumns.RELATIVE_PATH, FOLDER)
+            putLocation(FOLDER, name, mimeType, pending = false)
         }
         return ImageCapture.OutputFileOptions.Builder(
             context.contentResolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values,
@@ -83,8 +115,7 @@ object MediaStoreHelper {
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, name)
             put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
-            put(MediaStore.MediaColumns.RELATIVE_PATH, FOLDER)
-            put(MediaStore.MediaColumns.IS_PENDING, 1)
+            putLocation(FOLDER, name, "video/mp4", pending = true)
         }
         val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return null
         var ok = false
@@ -143,7 +174,7 @@ object MediaStoreHelper {
             android.util.Log.w("Zoomify", "Joining recording segments failed", e)
         }
         return if (ok) {
-            resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+            publish(resolver, uri)
             uri
         } else {
             resolver.delete(uri, null, null)
@@ -193,8 +224,7 @@ object MediaStoreHelper {
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, name)
             put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
-            put(MediaStore.MediaColumns.RELATIVE_PATH, FOLDER)
-            put(MediaStore.MediaColumns.IS_PENDING, 1)
+            putLocation(FOLDER, name, "video/mp4", pending = true)
         }
         val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return null
         var ok = false
@@ -285,7 +315,7 @@ object MediaStoreHelper {
             android.util.Log.w("Zoomify", "Joining segments with continuous audio failed", e)
         }
         return if (ok) {
-            resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+            publish(resolver, uri)
             uri
         } else {
             resolver.delete(uri, null, null)
@@ -410,13 +440,12 @@ object MediaStoreHelper {
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, name)
             put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
-            put(MediaStore.MediaColumns.RELATIVE_PATH, FOLDER)
-            put(MediaStore.MediaColumns.IS_PENDING, 1)
+            putLocation(FOLDER, name, "video/mp4", pending = true)
         }
         val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return null
         return try {
             resolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out) } }
-            resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+            publish(resolver, uri)
             uri
         } catch (e: Exception) {
             resolver.delete(uri, null, null)
@@ -428,7 +457,7 @@ object MediaStoreHelper {
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, name)
             put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
-            put(MediaStore.MediaColumns.RELATIVE_PATH, FOLDER)
+            putLocation(FOLDER, name, "video/mp4", pending = false)
         }
         return MediaStoreOutputOptions.Builder(context.contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
             .setContentValues(values)
@@ -508,14 +537,11 @@ object MediaStoreHelper {
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, name)
             put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
-            put(MediaStore.MediaColumns.RELATIVE_PATH, FOLDER)
-            put(MediaStore.MediaColumns.IS_PENDING, 1)
+            putLocation(FOLDER, name, "image/jpeg", pending = true)
         }
         val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
         resolver.openOutputStream(uri)?.use { out -> temp.inputStream().use { it.copyTo(out) } }
-        values.clear()
-        values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-        resolver.update(uri, values, null, null)
+        publish(resolver, uri)
         temp.delete()
         return uri to bitmapWidthForLabel(width, height, cropWidth, cropHeight, keepCropResolution)
     }
