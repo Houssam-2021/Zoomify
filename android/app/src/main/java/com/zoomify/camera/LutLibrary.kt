@@ -81,9 +81,9 @@ object LutLibrary {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, "$id.cube")
                 put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")
                 put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/MegaCam")
-        }
-        val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-        uri != null && context.contentResolver.openOutputStream(uri)?.use { it.write(bytes); true } == true
+            }
+            val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            uri != null && context.contentResolver.openOutputStream(uri)?.use { it.write(bytes); true } == true
         }
     } catch (e: Exception) {
         false

@@ -49,12 +49,34 @@ object MediaStoreHelper {
         }
     }
 
-    /** Clears IS_PENDING on Android 10+, so the item shows in the gallery; nothing to do before that. */
-    internal fun publish(resolver: android.content.ContentResolver, uri: Uri) {
+    /**
+     * Makes a finished item visible: clears IS_PENDING on Android 10+; before that (MegaCam Lab on Android 7–9)
+     * asks the media scanner to re-read the file so the gallery gets its real size and duration.
+     */
+    internal fun publish(context: Context, uri: Uri) {
         if (Build.VERSION.SDK_INT >= 29) {
-            publish(resolver, uri)
+            context.contentResolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+        } else {
+            dataPath(context, uri)?.let { android.media.MediaScannerConnection.scanFile(context, arrayOf(it), null, null) }
         }
     }
+
+    /** The file path of a gallery item (Android 7–9 only; Android 10+ doesn't give real paths). */
+    @Suppress("DEPRECATION")
+    private fun dataPath(context: Context, uri: Uri): String? = runCatching {
+        context.contentResolver.query(uri, arrayOf(MediaStore.MediaColumns.DATA), null, null, null)?.use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        }
+    }.getOrNull()
+
+    /** A muxer writing to a gallery item: by file descriptor on Android 8+, by file path on Android 7. */
+    private fun newMuxer(context: Context, uri: Uri, pfd: android.os.ParcelFileDescriptor): MediaMuxer =
+        if (Build.VERSION.SDK_INT >= 26) {
+            MediaMuxer(pfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        } else {
+            MediaMuxer(dataPath(context, uri) ?: throw java.io.IOException("No file path for $uri"),
+                MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        }
 
     fun imageOutputOptions(
         context: Context, name: String, mimeType: String, metadata: ImageCapture.Metadata,
@@ -121,7 +143,7 @@ object MediaStoreHelper {
         var ok = false
         try {
             resolver.openFileDescriptor(uri, "rw")?.use { pfd ->
-                val muxer = MediaMuxer(pfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                val muxer = newMuxer(context, uri, pfd)
                 try {
                     muxer.setOrientationHint(rotation)
                     val videoOut = muxer.addTrack(firstVideo)
@@ -174,7 +196,7 @@ object MediaStoreHelper {
             android.util.Log.w("Zoomify", "Joining recording segments failed", e)
         }
         return if (ok) {
-            publish(resolver, uri)
+            publish(context, uri)
             uri
         } else {
             resolver.delete(uri, null, null)
@@ -230,7 +252,7 @@ object MediaStoreHelper {
         var ok = false
         try {
             resolver.openFileDescriptor(uri, "rw")?.use { pfd ->
-                val muxer = MediaMuxer(pfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                val muxer = newMuxer(context, uri, pfd)
                 try {
                     muxer.setOrientationHint(rotation)
                     val videoOut = muxer.addTrack(firstVideo)
@@ -315,7 +337,7 @@ object MediaStoreHelper {
             android.util.Log.w("Zoomify", "Joining segments with continuous audio failed", e)
         }
         return if (ok) {
-            publish(resolver, uri)
+            publish(context, uri)
             uri
         } else {
             resolver.delete(uri, null, null)
@@ -445,7 +467,7 @@ object MediaStoreHelper {
         val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return null
         return try {
             resolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out) } }
-            publish(resolver, uri)
+            publish(context, uri)
             uri
         } catch (e: Exception) {
             resolver.delete(uri, null, null)
@@ -541,7 +563,7 @@ object MediaStoreHelper {
         }
         val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
         resolver.openOutputStream(uri)?.use { out -> temp.inputStream().use { it.copyTo(out) } }
-        publish(resolver, uri)
+        publish(context, uri)
         temp.delete()
         return uri to bitmapWidthForLabel(width, height, cropWidth, cropHeight, keepCropResolution)
     }
@@ -601,8 +623,36 @@ object MediaStoreHelper {
     }
 
     fun loadThumbnail(context: Context, uri: Uri, size: Int = 240): Bitmap? = try {
-        context.contentResolver.loadThumbnail(uri, Size(size, size), null)
+        if (Build.VERSION.SDK_INT >= 29) {
+            context.contentResolver.loadThumbnail(uri, Size(size, size), null)
+        } else {
+            legacyThumbnail(context, uri, size)
+        }
     } catch (e: Exception) {
         null
+    }
+
+    /** Android 7–9 (MegaCam Lab only): a frame for videos, a downsampled decode for photos. */
+    private fun legacyThumbnail(context: Context, uri: Uri, size: Int): Bitmap? {
+        val type = context.contentResolver.getType(uri).orEmpty()
+        if (type.startsWith("video/")) {
+            val r = MediaMetadataRetriever()
+            return try {
+                r.setDataSource(context, uri)
+                r.getFrameAtTime(0)?.let { scaleDown(it, size) }
+            } finally { runCatching { r.release() } }
+        }
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        var sample = 1
+        while (bounds.outWidth / (sample * 2) >= size && bounds.outHeight / (sample * 2) >= size) sample *= 2
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        return context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+    }
+
+    private fun scaleDown(b: Bitmap, size: Int): Bitmap {
+        val scale = size.toFloat() / minOf(b.width, b.height)
+        if (scale >= 1f) return b
+        return Bitmap.createScaledBitmap(b, (b.width * scale).toInt().coerceAtLeast(1), (b.height * scale).toInt().coerceAtLeast(1), true)
     }
 }
