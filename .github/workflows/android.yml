@@ -100,6 +100,9 @@ jobs:
         run: |
           ./gradlew --no-daemon lintLab || true
           cat app/build/reports/lint-api.txt || true
+          API_XML=$(find "$ANDROID_HOME/platforms" -name api-versions.xml | sort | tail -1)
+          echo "API database: $API_XML"
+          [ -n "$API_XML" ] && python3 tools/api_scan.py "$API_XML" 24 app/src/main/java app/src/lab/java || true
 
       # Public releases are never signed with the compromised legacy key. Without the new key, stop here.
       - name: Require the new signing key

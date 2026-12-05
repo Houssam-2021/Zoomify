@@ -370,6 +370,7 @@ class CameraController(private val activity: ComponentActivity) {
             resultOis = result.get(CaptureResult.LENS_OPTICAL_STABILIZATION_MODE)
             // Hardware EIS on (1 = ON, 2 = PREVIEW_STABILIZATION): let it handle small fast shakes.
             horizonLock.cooperativeWithEis = eis == 1 || eis == 2
+            if (android.os.Build.VERSION.SDK_INT < 29) return   // Android 7–9 (MegaCam Lab): no physical-lens report
             val id = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID) ?: return
             if (isRecording && recordingLenses.lastOrNull() != "lens $id") recordingLenses += "lens $id"
             val previous = lastPhysicalCameraId
