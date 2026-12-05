@@ -62,6 +62,18 @@ android {
     lint {
         checkReleaseBuilds = false
         abortOnError = false
+        // CI runs lint on MegaCam Lab (Android 7+) to list calls that need a newer Android than the phone has.
+        checkOnly += setOf("NewApi", "InlinedApi")
+        textReport = true
+        textOutput = file("build/reports/lint-api.txt")
+    }
+}
+
+// MegaCam Lab also runs on older phones (Android 7 Nougat, e.g. Redmi Note 4) to try features there; the Play build
+// stays on Android 11+. Code that needs a newer Android checks the version and falls back.
+androidComponents {
+    beforeVariants(selector().withBuildType("lab")) { variant ->
+        variant.minSdk = 24
     }
 }
 

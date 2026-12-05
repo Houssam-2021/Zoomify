@@ -94,6 +94,13 @@ jobs:
           path: ${{ runner.temp }}/MegaCam-Lab.apk
           retention-days: 14
 
+      # MegaCam Lab runs on Android 7+: list any call that needs a newer Android (informational, never fails the build).
+      - name: MegaCam Lab Android 7 API check
+        continue-on-error: true
+        run: |
+          ./gradlew --no-daemon lintLab || true
+          cat app/build/reports/lint-api.txt || true
+
       # Public releases are never signed with the compromised legacy key. Without the new key, stop here.
       - name: Require the new signing key
         if: env.HAS_SIGNING_KEY != 'true'
