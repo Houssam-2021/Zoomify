@@ -10,13 +10,13 @@ api_xml, MIN, dirs = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
 classes = {}                       # fq dotted name -> (since, {member: since})
 for c in ET.parse(api_xml).getroot().iter('class'):
     name = c.get('name').replace('/', '.').replace('$', '.')
-    since = int(c.get('since', '1'))
+    since = int(float(c.get('since', '1')))
     members = {}
     for m in c:
         if m.tag not in ('field', 'method'):
             continue
         n = m.get('name')
-        s = int(m.get('since', since))
+        s = int(float(m.get('since', since)))
         if m.tag == 'method':
             n = n.split('(')[0]
             if n == '<init>':
