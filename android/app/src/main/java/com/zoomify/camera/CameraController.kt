@@ -219,6 +219,9 @@ class CameraController(private val activity: ComponentActivity) {
 
     private val mainExecutor = ContextCompat.getMainExecutor(activity)
     private val ioExecutor = Executors.newSingleThreadExecutor()
+    /** Lab AI Zoom Enhance: its own thread, so a slow model never holds up the next photo. */
+    private val aiExecutor = Executors.newSingleThreadExecutor()
+    val aiZoom = AiZoom(activity)
     private val processor = ZoomBlurProcessor()
     private val zoomAnimator = ZoomAnimator { zoom, velocity -> onZoomFrame(zoom, velocity) }
     private val horizonLock = HorizonLock(activity) { crop -> processor.horizonCrop = crop }
@@ -1710,19 +1713,30 @@ class CameraController(private val activity: ComponentActivity) {
                 // Full-resolution camera JPEG, then Velora's colour + digital zoom on the CPU at full resolution.
                 val file = File(activity.cacheDir, "$name.jpg")
                 val options = ImageCapture.OutputFileOptions.Builder(file).setMetadata(metadata).build()
+                val portraitSettings = if (BuildConfig.LAB && portraitOn && mode == CaptureMode.PHOTO) {
+                    PortraitSettings(portraitAuto, portraitFocus, portraitStrength)
+                } else null
+                val aiModel = aiZoom.modelFor(digital)
                 capture.takePicture(options, ioExecutor, saved {
                     val result = try {
                         MediaStoreHelper.saveProcessedJpeg(activity, file, digital, look, lut, name,
                             levelRadians = level, cleanColourNoise = BuildConfig.LAB, keepCropResolution = BuildConfig.LAB,
-                            portrait = if (BuildConfig.LAB && portraitOn && mode == CaptureMode.PHOTO) {
-                                PortraitSettings(portraitAuto, portraitFocus, portraitStrength)
-                            } else null)
+                            portrait = portraitSettings)
                     } catch (e: Throwable) {
                         null
                     }
-                    file.delete()
-                    if (result != null) finishCapture(result.first, "Saved high-quality JPEG · ${result.second}")
-                    else finishCapture(null, "Could not process the photo")
+                    if (result != null) {
+                        finishCapture(result.first,
+                            "Saved high-quality JPEG · ${result.second}" + if (aiModel != null) " · AI enhancing a copy…" else "")
+                    } else {
+                        finishCapture(null, "Could not process the photo")
+                    }
+                    if (aiModel != null && result != null) {
+                        // The original is saved; the enhanced copy follows on its own thread.
+                        aiExecutor.execute { saveAiCopy(file, digital, look, lut, name, level, portraitSettings, aiModel) }
+                    } else {
+                        file.delete()
+                    }
                 })
             } else {
                 val options = MediaStoreHelper.imageOutputOptions(activity, name, "image/jpeg", metadata)
@@ -1732,6 +1746,42 @@ class CameraController(private val activity: ComponentActivity) {
                 val options = MediaStoreHelper.imageOutputOptions(activity, name, "image/jpeg", metadata)
                 capture.takePicture(options, ioExecutor, saved { finishCapture(it.savedUri, "Saved ${photoFormat.label} photo") })
             }
+        }
+    }
+
+    /** Lab AI Zoom Enhance: saves an enhanced copy ("_AI") next to the original, or explains why it didn't. */
+    private fun saveAiCopy(
+        file: File, digital: Float, look: ColorLook, lut: Lut?, name: String, level: Float,
+        portrait: PortraitSettings?, modelId: String,
+    ) {
+        val engine = aiZoom.engine
+        var message = "AI enhance failed"
+        try {
+            val result = if (engine == null) null else MediaStoreHelper.saveProcessedJpeg(
+                activity, file, digital, look, lut, "${name}_AI",
+                levelRadians = level, cleanColourNoise = true, keepCropResolution = true, portrait = portrait,
+                enhance = { crop, fullW, fullH ->
+                    val r = engine.enhance(crop, modelId, fullW, fullH)
+                    message = r.message
+                    r.bitmap
+                },
+            )
+            if (result != null) {
+                val thumb = MediaStoreHelper.loadThumbnail(activity, result.first)
+                mainExecutor.execute {
+                    lastCapture = LastCapture(result.first, isVideo = false)
+                    if (thumb != null) thumbnail = thumb
+                }
+            }
+        } catch (t: Throwable) {
+            android.util.Log.w("Zoomify", "AI enhance failed", t)
+            message = if (t is OutOfMemoryError) "AI enhance: not enough memory, try a lighter model" else "AI enhance failed"
+        } finally {
+            file.delete()
+        }
+        mainExecutor.execute {
+            toast = message
+            aiZoom.lastResult = message
         }
     }
 

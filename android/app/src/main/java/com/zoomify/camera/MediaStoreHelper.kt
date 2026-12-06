@@ -495,6 +495,8 @@ object MediaStoreHelper {
         context: Context, source: File, zoom: Float, look: ColorLook, lut: Lut?, name: String,
         levelRadians: Float = 0f, cleanColourNoise: Boolean = false, keepCropResolution: Boolean = false,
         portrait: PortraitSettings? = null,
+        /** Lab AI Zoom: enlarges the crop (given the sensor's full width and height); null result = don't save. */
+        enhance: ((Bitmap, Int, Int) -> Bitmap?)? = null,
     ): Pair<Uri, String>? {
         val options = BitmapFactory.Options().apply { inMutable = true }
         @Suppress("DEPRECATION")
@@ -519,6 +521,18 @@ object MediaStoreHelper {
             bitmap = copy
         }
         if (cleanColourNoise) ChromaDenoise.apply(bitmap)   // before the look, which would amplify it
+        if (enhance != null) {
+            // After the noise clean-up (the model would sharpen noise too), before the look and the LUT.
+            val better = enhance(bitmap, width, height)
+            if (better == null) {
+                bitmap.recycle()
+                return null
+            }
+            if (better !== bitmap) {
+                bitmap.recycle()
+                bitmap = if (better.isMutable) better else better.copy(Bitmap.Config.ARGB_8888, true).also { better.recycle() }
+            }
+        }
         if (portrait != null) {
             // Lab Portrait: the same lens blur as the preview, worked out on the full photo.
             val segmenter = SegmenterFactory.create(context, stream = false)
@@ -549,6 +563,8 @@ object MediaStoreHelper {
             bitmap = level
         }
         ColorLookProcessor.apply(bitmap, look, lut)
+        val outW = bitmap.width
+        val outH = bitmap.height
 
         val temp = File(context.cacheDir, "$name-processed.jpg")
         FileOutputStream(temp).use { bitmap.compress(Bitmap.CompressFormat.JPEG, 98, it) }
@@ -565,7 +581,7 @@ object MediaStoreHelper {
         resolver.openOutputStream(uri)?.use { out -> temp.inputStream().use { it.copyTo(out) } }
         publish(context, uri)
         temp.delete()
-        return uri to bitmapWidthForLabel(width, height, cropWidth, cropHeight, keepCropResolution)
+        return uri to if (enhance != null) "AI ${outW}×${outH}" else bitmapWidthForLabel(width, height, cropWidth, cropHeight, keepCropResolution)
     }
 
     private fun copyExif(from: File, to: File) {

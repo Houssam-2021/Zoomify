@@ -4,4 +4,7 @@
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
+    <!-- MegaCam Lab, AI Zoom Enhance: only to download the AI models you choose, from one fixed HTTPS server
+         (fingerprint-checked). Photos are processed on the phone and never uploaded. -->
+    <uses-permission android:name="android.permission.INTERNET" />
 </manifest>

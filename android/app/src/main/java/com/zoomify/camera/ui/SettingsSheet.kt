@@ -53,6 +53,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.zoomify.camera.AiZoom
 import com.zoomify.camera.BuildConfig
 import com.zoomify.camera.CameraController
 import com.zoomify.camera.CaptureMode
@@ -213,6 +214,8 @@ fun SettingsSheet(c: CameraController, onDismiss: () -> Unit) {
                 enabled = { it !in c.unsupportedPhotoFormats },
                 onSelect = c::choosePhotoFormat,
                 note = "RAW saves 16-bit DNG files to DCIM/MegaCam. ${c.rawStatus}")
+
+            if (BuildConfig.LAB && c.aiZoom.engine != null) AiZoomSection(c.aiZoom)
 
             Section("CAMERA")
             Choices("Preview performance", c.previewPerformance.label, PreviewPerformance.entries, c.previewPerformance,
@@ -410,3 +413,67 @@ private fun SheetButton(text: String, background: Color, color: Color, modifier:
 
 @Suppress("unused")
 private fun uriLabel(uri: Uri) = uri.lastPathSegment ?: ""
+
+/** MegaCam Lab: AI Zoom Enhance settings: on/off and the models this phone can download. */
+@Composable
+private fun AiZoomSection(ai: AiZoom) {
+    val engine = ai.engine ?: return
+    Section("AI ZOOM ENHANCE · LAB EXPERIMENT")
+    Toggle("AI Zoom Enhance",
+        "From ${ai.minDigitalZoom.roundToInt()}× digital zoom, JPEG photos get an enhanced copy saved next to the " +
+            "original (\"_AI\"). It sharpens only what's in the photo: the result is checked against the original " +
+            "pixel by pixel and by recognising what's in it, and nothing is saved if it doesn't match.",
+        ai.enabled, ai::toggle)
+    Note("Runs entirely on this phone; photos are never uploaded. Models download only when you tap Download, " +
+        "over HTTPS from Qualcomm AI Hub's public server, and are installed only if their fingerprint (SHA-256) " +
+        "matches the one built into MegaCam.")
+    for (model in engine.models) {
+        val installed = model.id in ai.installed
+        val selected = installed && model.id == ai.selectedId
+        val downloading = ai.progress[model.id]
+        Column(
+            Modifier
+                .padding(top = 12.dp)
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(if (selected) Accent.copy(alpha = 0.14f) else Color.White.copy(alpha = 0.06f))
+                .border(1.dp, if (selected) Accent.copy(alpha = 0.6f) else Color.White.copy(alpha = 0.08f),
+                    RoundedCornerShape(14.dp))
+                .padding(14.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(model.title, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Medium,
+                    modifier = Modifier.weight(1f))
+                Text(sizeLabel(model.downloadBytes), color = Dim, fontSize = 12.sp)
+            }
+            val tags = buildList {
+                if (model.id == engine.recommendedId) add("Recommended for this phone")
+                add(if (model.creative) "Creative" else "Faithful")
+                if (model.slow) add("Slow")
+                add(model.license)
+            }
+            Text(tags.joinToString(" · "), color = Accent, fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp))
+            Note(model.about)
+            ai.notes[model.id]?.let { Note(it) }
+            val reason = model.unavailableReason
+            when {
+                reason != null && !installed -> Note(reason)
+                downloading != null -> Note("Downloading… ${(downloading * 100).roundToInt()}%")
+                installed -> Row(Modifier.padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SheetButton(if (selected) "In use" else "Use", if (selected) Accent.copy(alpha = 0.25f)
+                        else Color.White.copy(alpha = 0.1f), Color.White, Modifier.weight(1f)) { ai.select(model.id) }
+                    SheetButton("Delete", Color.White.copy(alpha = 0.06f), Color.White.copy(alpha = 0.7f),
+                        Modifier.weight(1f)) { ai.delete(model.id) }
+                }
+                else -> SheetButton("Download", Color.White.copy(alpha = 0.1f), Color.White,
+                    Modifier.padding(top = 10.dp).fillMaxWidth()) { ai.download(model.id) }
+            }
+        }
+    }
+    ai.lastResult?.let { Note("Last photo: $it") }
+}
+
+private fun sizeLabel(bytes: Long): String = when {
+    bytes >= 1_000_000 -> String.format(Locale.US, "%.1f MB", bytes / 1_000_000.0)
+    else -> "${(bytes + 999) / 1000} KB"
+}
