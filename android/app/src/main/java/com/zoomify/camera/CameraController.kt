@@ -325,7 +325,20 @@ class CameraController(private val activity: ComponentActivity) {
 
     // Separate ultra-wide camera (phones that don't put the ultra-wide inside the main logical camera).
     /** Back cameras that aren't fused into the main logical camera: an ultra-wide (< 1x) and/or telephotos (> 1x). */
-    private data class SeparateLens(val id: String, val ratio: Float)
+    /**
+     * A lens reached by switching camera. [physicalOf]: a hidden lens inside that logical camera (Lab), opened through
+     * it with CameraX's physical-camera selection, for phones that list no separate ultra-wide to apps.
+     */
+    private data class SeparateLens(val id: String, val ratio: Float, val physicalOf: String? = null)
+
+    private fun lensSelector(lens: SeparateLens): CameraSelector {
+        val cameraId = lens.physicalOf ?: lens.id
+        val builder = CameraSelector.Builder().addCameraFilter { infos ->
+            infos.filter { Camera2CameraInfo.from(it).cameraId == cameraId }
+        }
+        if (lens.physicalOf != null) builder.setPhysicalCameraId(lens.id)
+        return builder.build()
+    }
     private var separateLenses: List<SeparateLens> = emptyList()
     /** Native zoom of every telephoto, fused or separate (shown as presets). */
     private var teleRatios: List<Float> = emptyList()
@@ -536,9 +549,7 @@ class CameraController(private val activity: ComponentActivity) {
             useRawCamera -> CameraSelector.Builder().addCameraFilter { infos ->
                 infos.filter { Camera2CameraInfo.from(it).cameraId == rawCameraId }
             }.build()
-            lens != null -> CameraSelector.Builder().addCameraFilter { infos ->
-                infos.filter { Camera2CameraInfo.from(it).cameraId == lens.id }
-            }.build()
+            lens != null -> lensSelector(lens)
             else -> mainSelector
         }
         val cameraInfo = provider.getCameraInfo(selector)
@@ -973,6 +984,7 @@ class CameraController(private val activity: ComponentActivity) {
 
         // Telephotos inside the main logical camera (reached by zooming the main camera).
         val fusedTele = mutableListOf<Float>()
+        var hiddenUltraWide: SeparateLens? = null
         try {
             val manager = activity.getSystemService(android.hardware.camera2.CameraManager::class.java)
             val physicalIds = if (android.os.Build.VERSION.SDK_INT >= 28) {
@@ -981,6 +993,10 @@ class CameraController(private val activity: ComponentActivity) {
             for (id in physicalIds) {
                 val ratio = (fovMetric(manager.getCameraCharacteristics(id)) ?: continue) / mainMetric
                 if (ratio > 1.6f) fusedTele += ratio
+                // Lab: an ultra-wide hidden inside the main camera that its zoom doesn't reach (zoom starts at 1×).
+                if (BuildConfig.LAB && ratio < 0.8f && mainMin >= 0.95f &&
+                    (hiddenUltraWide == null || ratio < hiddenUltraWide!!.ratio)
+                ) hiddenUltraWide = SeparateLens(id, ratio, physicalOf = mainId)
             }
         } catch (e: Exception) {
             // Physical cameras hidden: fall back to the separate-camera scan below.
@@ -1000,6 +1016,8 @@ class CameraController(private val activity: ComponentActivity) {
                     teles.none { abs(ln(it.ratio / ratio)) < 0.1f } -> teles += SeparateLens(id, ratio)
             }
         }
+        // A separate ultra-wide listed for apps is preferred; the hidden one is the fallback (Lab).
+        if (ultraWide == null) ultraWide = hiddenUltraWide
         separateLenses = listOfNotNull(ultraWide) + teles.sortedBy { it.ratio }
         lensLayoutText = buildString {
             append("main camera $mainId (zoom from ${"%.2f".format(Locale.US, mainMin)}×)")
@@ -1023,9 +1041,32 @@ class CameraController(private val activity: ComponentActivity) {
                 }
             }.getOrNull()
             if (clocks != null) append(" · frame clocks $clocks")
+            ultraWide?.let { append(" · ultra-wide used: ${it.id}" + if (it.physicalOf != null) " (hidden, inside ${it.physicalOf})" else "") }
+            if (BuildConfig.LAB) hiddenCameraIds(mainMetric).takeIf { it.isNotEmpty() }?.let { append(" · hidden camera IDs $it") }
         }
         teleRatios = (fusedTele + teles.map { it.ratio }).map { (it * 10).roundToInt() / 10f }.distinct().sorted()
     }
+
+    /**
+     * Lab diagnostics: camera IDs the phone doesn't list for apps but still describes (like SmoothCam's ID list).
+     * Only for the report: CameraX can't open these directly; hidden lenses inside a listed camera are used above.
+     */
+    private var hiddenIdsCache: String? = null
+    private fun hiddenCameraIds(mainMetric: Float): String = hiddenIdsCache ?: probeHiddenIds(mainMetric).also { hiddenIdsCache = it }
+
+    private fun probeHiddenIds(mainMetric: Float): String = runCatching {
+        val manager = activity.getSystemService(android.hardware.camera2.CameraManager::class.java)
+        val listed = manager.cameraIdList.toSet()
+        (0 until 64).map { it.toString() }.filter { it !in listed }.mapNotNull { id ->
+            val chars = runCatching { manager.getCameraCharacteristics(id) }.getOrNull() ?: return@mapNotNull null
+            val facing = when (chars.get(CameraCharacteristics.LENS_FACING)) {
+                CameraCharacteristics.LENS_FACING_BACK -> "back"
+                CameraCharacteristics.LENS_FACING_FRONT -> "front"
+                else -> "other"
+            }
+            id + " ($facing" + (fovMetric(chars)?.let { " %.2f×".format(Locale.US, it / mainMetric) } ?: "") + ")"
+        }.joinToString()
+    }.getOrDefault("")
 
     private fun hasRaw(info: CameraInfo): Boolean {
         val formats = ImageCapture.getImageCaptureCapabilities(info).supportedOutputFormats
@@ -1192,8 +1233,7 @@ class CameraController(private val activity: ComponentActivity) {
         lensHopInProgress = true
         freezeFrame = previewView.bitmap
         activity.lifecycleScope.launch {
-            fun selectorFor(lens: SeparateLens?) = if (lens == null) (if (lensFacing == CameraSelector.LENS_FACING_FRONT) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA) else CameraSelector.Builder()
-                .addCameraFilter { infos -> infos.filter { Camera2CameraInfo.from(it).cameraId == lens.id } }.build()
+            fun selectorFor(lens: SeparateLens?) = if (lens == null) (if (lensFacing == CameraSelector.LENS_FACING_FRONT) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA) else lensSelector(lens)
             fun bindTo(lens: SeparateLens?): Camera? = runCatching {
                 val selector = selectorFor(lens)
                 bindSession(
