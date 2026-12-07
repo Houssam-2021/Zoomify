@@ -439,7 +439,7 @@ class CameraController(private val activity: ComponentActivity) {
         zoomAnimator.smoothness = smoothness.toDouble()
         processor.blurStrength = blurStrength
         processor.look = colorLook
-        lutId?.let { processor.setLut(LutLibrary.load(activity, it)) }
+        lutId?.let { loadLutInBackground(it) }
         val future = ProcessCameraProvider.getInstance(activity)
         future.addListener({
             try {
@@ -1590,8 +1590,17 @@ class CameraController(private val activity: ComponentActivity) {
 
     fun chooseLut(id: String?) {
         lutId = id
-        processor.setLut(id?.let { LutLibrary.load(activity, it) })
+        if (id == null) processor.setLut(null) else loadLutInBackground(id)
         updateGrades(processor.previewGrade.horizon)
+    }
+
+    /** Reads a LUT off the main thread (it's ~1 MB of text), then hands it to the GPU if it's still the chosen one. */
+    private fun loadLutInBackground(id: String) {
+        LutLibrary.cached(id)?.let { processor.setLut(it); return }
+        ioExecutor.execute {
+            val lut = LutLibrary.load(activity, id)
+            mainExecutor.execute { if (lutId == id) processor.setLut(lut) }
+        }
     }
 
     fun chooseLutTarget(value: LutTarget) {
@@ -1723,7 +1732,8 @@ class CameraController(private val activity: ComponentActivity) {
         val metadata = ImageCapture.Metadata().apply {
             isReversedHorizontal = lensFacing == CameraSelector.LENS_FACING_FRONT && mirrorFront
         }
-        val lut = if (lutTarget == LutTarget.ALL) lutId?.let { LutLibrary.load(activity, it) } else null
+        // Loaded on the save thread below (never here on the main thread); usually already cached by the preview.
+        val photoLutId = if (lutTarget == LutTarget.ALL) lutId else null
         val look = if (photoPipeline == PhotoPipeline.PROCESSED) colorLook else ColorLook.NEUTRAL
         // Horizon lock (Lab, photo/live): the counter-rotation the viewfinder shows right now.
         val level = if (horizonActive && mode != CaptureMode.VIDEO) {
@@ -1749,7 +1759,7 @@ class CameraController(private val activity: ComponentActivity) {
                 val raw = MediaStoreHelper.imageOutputOptions(activity, name, "image/x-adobe-dng", metadata)
                 capture.takePicture(raw, ioExecutor, saved { finishCapture(it.savedUri, "Saved RAW 16-bit DNG") })
             }
-            PhotoFormat.JPEG -> if (digital > 1.01f || look != ColorLook.NEUTRAL || lut != null || level != 0f || BuildConfig.LAB) {
+            PhotoFormat.JPEG -> if (digital > 1.01f || look != ColorLook.NEUTRAL || photoLutId != null || level != 0f || BuildConfig.LAB) {
                 // Full-resolution camera JPEG, then Velora's colour + digital zoom on the CPU at full resolution.
                 val file = File(activity.cacheDir, "$name.jpg")
                 val options = ImageCapture.OutputFileOptions.Builder(file).setMetadata(metadata).build()
@@ -1758,6 +1768,7 @@ class CameraController(private val activity: ComponentActivity) {
                 } else null
                 val aiModel = aiZoom.modelFor(digital)
                 capture.takePicture(options, ioExecutor, saved {
+                    val lut = photoLutId?.let { LutLibrary.load(activity, it) }
                     val result = try {
                         MediaStoreHelper.saveProcessedJpeg(activity, file, digital, look, lut, name,
                             levelRadians = level, cleanColourNoise = BuildConfig.LAB, keepCropResolution = BuildConfig.LAB,
@@ -1842,6 +1853,7 @@ class CameraController(private val activity: ComponentActivity) {
     private fun startRecording() {
         if (BuildConfig.SMOOTH_LENS_HOP) return startSegmentedRecording()
         val capture = videoCapture ?: return
+        if (recording != null) return   // a second tap while the first recording is still starting
         horizonLock.targetRotation = targetRotation
         val pending = capture.output.prepareRecording(activity, MediaStoreHelper.videoOutputOptions(activity, newName("MegaCam_")))
         val hasMic = ContextCompat.checkSelfPermission(activity, Manifest.permission.RECORD_AUDIO) ==
@@ -1862,29 +1874,37 @@ class CameraController(private val activity: ComponentActivity) {
         val size = capture.resolutionInfo?.resolution
         val sizeText = if (size != null) "${size.width}×${size.height}" else videoResolution.label
         toast = "${effectivePath.label} recording · $sizeText · $activeFps fps · ${bitrate.mbps} Mb/s target"
-        recording = withAudio.start(mainExecutor) { event ->
-            when (event) {
-                is VideoRecordEvent.Start -> recordingStartedAt = SystemClock.elapsedRealtime()
-                is VideoRecordEvent.Finalize -> {
-                    isRecording = false
-                    recording = null
-                    val uri = event.outputResults.outputUri
-                    if (uri != Uri.EMPTY) {
-                        ioExecutor.execute {
-                            val bitmap = MediaStoreHelper.loadThumbnail(activity, uri)
-                            val recorded = MediaStoreHelper.recordedFrameRate(activity, uri)
-                            mainExecutor.execute {
-                                lastCapture = LastCapture(uri, isVideo = true)
-                                if (bitmap != null) thumbnail = bitmap
-                                lastRecordingFps = recorded?.let { "%.1f fps (%d frames)".format(Locale.US, it.first, it.second) } ?: "unknown"
-                                toast = "Video saved $sizeText · MP4" + (recorded?.let { " · %.1f fps recorded".format(Locale.US, it.first) } ?: "")
+        recording = try {
+            withAudio.start(mainExecutor) { event ->
+                when (event) {
+                    is VideoRecordEvent.Start -> recordingStartedAt = SystemClock.elapsedRealtime()
+                    is VideoRecordEvent.Finalize -> {
+                        isRecording = false
+                        recording = null
+                        val uri = event.outputResults.outputUri
+                        if (uri != Uri.EMPTY) {
+                            ioExecutor.execute {
+                                val bitmap = MediaStoreHelper.loadThumbnail(activity, uri)
+                                val recorded = MediaStoreHelper.recordedFrameRate(activity, uri)
+                                mainExecutor.execute {
+                                    lastCapture = LastCapture(uri, isVideo = true)
+                                    if (bitmap != null) thumbnail = bitmap
+                                    lastRecordingFps = recorded?.let { "%.1f fps (%d frames)".format(Locale.US, it.first, it.second) } ?: "unknown"
+                                    toast = "Video saved $sizeText · MP4" + (recorded?.let { " · %.1f fps recorded".format(Locale.US, it.first) } ?: "")
+                                }
                             }
+                        } else if (event.hasError()) {
+                            toast = "Recording failed (error ${event.error})"
                         }
-                    } else if (event.hasError()) {
-                        toast = "Recording failed (error ${event.error})"
                     }
                 }
             }
+        } catch (e: IllegalStateException) {
+            // CameraX refuses to start (camera still rebinding, or a recording already active): don't crash.
+            android.util.Log.w("Zoomify", "Recording could not start", e)
+            isRecording = false
+            toast = "Camera not ready, tap record again"
+            null
         }
     }
 

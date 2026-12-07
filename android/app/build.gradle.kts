@@ -7,7 +7,7 @@ plugins {
 }
 
 // Bump for every release. CI can override it for test-only builds (-PzoomifyTestVersionCode=N); those are never published.
-val zoomifyVersionCode = 19
+val zoomifyVersionCode = 20
 
 android {
     namespace = "com.zoomify.camera"
@@ -18,7 +18,7 @@ android {
         minSdk = 30          // Android 11: CONTROL_ZOOM_RATIO, i.e. seamless 0.5x <-> 1x on multi-lens phones
         targetSdk = 36
         versionCode = (project.findProperty("zoomifyTestVersionCode") as String?)?.toInt() ?: zoomifyVersionCode
-        versionName = "1.2-beta.17"
+        versionName = "1.2-beta.18"
         manifestPlaceholders["appLabel"] = "MegaCam"
         // Experimental features, on only in the private "lab" build (MegaCam Lab, installed with adb, never on Play).
         buildConfigField("boolean", "SMOOTH_LENS_HOP", "false")

@@ -99,7 +99,7 @@ fun SettingsSheet(c: CameraController, onDismiss: () -> Unit) {
     val close: () -> Unit = { scope.launch { state.hide() }.invokeOnCompletion { onDismiss() } }
     val context = LocalContext.current
     val lutTitles = remember {
-        LutLibrary.creativeIds.associateWith { id -> LutLibrary.load(context, id)?.title ?: id }
+        LutLibrary.creativeIds.associateWith { id -> LutLibrary.title(context, id) }
     }
     ModalBottomSheet(
         onDismissRequest = onDismiss, sheetState = state, containerColor = SheetColor,

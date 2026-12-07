@@ -480,7 +480,7 @@ private fun LutStrip(controller: CameraController) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val titles = remember {
         com.zoomify.camera.LutLibrary.creativeIds.associateWith { id ->
-            com.zoomify.camera.LutLibrary.load(context, id)?.title ?: id
+            com.zoomify.camera.LutLibrary.title(context, id)
         }
     }
     Row(

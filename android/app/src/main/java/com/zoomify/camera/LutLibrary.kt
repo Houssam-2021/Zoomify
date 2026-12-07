@@ -35,6 +35,26 @@ object LutLibrary {
     val creativeIds = listOf("teal_orange", "warm_film", "cool_matte", "mono_classic", "bleach_bypass", "golden_hour")
 
     private val cache = HashMap<String, Lut>()
+    private val titles = HashMap<String, String>()
+
+    /**
+     * The LUT's display name, read from its first lines only. Menus call this on the main thread; parsing whole
+     * LUTs there froze slower phones ("app not responding" reports from 1.2-beta.14 to .16).
+     */
+    @Synchronized
+    fun title(context: Context, id: String): String = titles[id] ?: cache[id]?.title ?: try {
+        context.assets.open("luts/$id.cube").bufferedReader().use { reader ->
+            generateSequence { reader.readLine() }.take(20)
+                .firstOrNull { it.trim().startsWith("TITLE") }
+                ?.substringAfter("TITLE")?.trim()?.trim('"') ?: id
+        }
+    } catch (e: Exception) {
+        id
+    }.also { titles[id] = it }
+
+    /** A LUT already loaded, without touching the disk (safe on the main thread). */
+    @Synchronized
+    fun cached(id: String): Lut? = cache[id]
 
     @Synchronized
     fun load(context: Context, id: String): Lut? = cache[id] ?: try {
@@ -46,24 +66,37 @@ object LutLibrary {
     fun parse(id: String, text: String): Lut {
         var title = id
         var size = 0
-        val values = ArrayList<Float>()
+        var values = FloatArray(0)
+        var count = 0
         for (raw in text.lineSequence()) {
             val line = raw.trim()
             if (line.isEmpty() || line.startsWith("#")) continue
             when {
                 line.startsWith("TITLE") -> title = line.substringAfter("TITLE").trim().trim('"')
-                line.startsWith("LUT_3D_SIZE") -> size = line.substringAfter("LUT_3D_SIZE").trim().toInt()
+                line.startsWith("LUT_3D_SIZE") -> {
+                    size = line.substringAfter("LUT_3D_SIZE").trim().toInt()
+                    values = FloatArray(size * size * size * 3)
+                }
                 line.startsWith("DOMAIN_") || line.startsWith("LUT_1D") -> Unit
                 line[0].isDigit() || line[0] == '-' || line[0] == '.' -> {
-                    val parts = line.split(Regex("\\s+"))
-                    if (parts.size >= 3) {
-                        values += parts[0].toFloat(); values += parts[1].toFloat(); values += parts[2].toFloat()
+                    // Three numbers separated by spaces or tabs (no regex, no boxing: this runs 36,000 times).
+                    var start = -1
+                    var taken = 0
+                    for (i in 0..line.length) {
+                        val blank = i == line.length || line[i] == ' ' || line[i] == '\t'
+                        if (!blank) { if (start < 0) start = i; continue }
+                        if (start >= 0 && taken < 3) {
+                            require(count < values.size) { "Bad LUT $id" }
+                            values[count++] = line.substring(start, i).toFloat()
+                            taken++
+                        }
+                        start = -1
                     }
                 }
             }
         }
-        require(size >= 2 && values.size == size * size * size * 3) { "Bad LUT $id" }
-        return Lut(id, title, size, values.toFloatArray())
+        require(size >= 2 && count == size * size * size * 3) { "Bad LUT $id" }
+        return Lut(id, title, size, values)
     }
 
     /** Saves a LUT's .cube to Downloads/Zoomify, e.g. the Log LUT for grading in Resolve or Premiere. */
