@@ -685,12 +685,21 @@ class CameraController(private val activity: ComponentActivity) {
             digitalZoomAllowed = photoFormat == PhotoFormat.JPEG
         } else {
             val range = if (hdr) DynamicRange.HLG_10_BIT else DynamicRange.SDR
-            val qualities = videoCaps.getSupportedQualities(range)
             val wanted = videoResolution.quality
-            val recorder = Recorder.Builder()
+            // Sizes come from the phone's CamcorderProfile list by default. Some phones (Galaxy A36) leave 4K out of
+            // it although the camera and the encoder both handle it; then ask the camera + encoder directly.
+            val profileQualities = videoCaps.getSupportedQualities(range)
+            val codecQualities = runCatching {
+                Recorder.getVideoCapabilities(cameraInfo, Recorder.VIDEO_CAPABILITIES_SOURCE_CODEC_CAPABILITIES)
+                    .getSupportedQualities(range)
+            }.getOrDefault(emptyList())
+            val useCodecSource = wanted !in profileQualities && wanted in codecQualities
+            val qualities = if (useCodecSource) codecQualities else profileQualities
+            val recorderBuilder = Recorder.Builder()
                 .setQualitySelector(QualitySelector.from(wanted, FallbackStrategy.lowerQualityOrHigherThan(wanted)))
                 .setTargetVideoEncodingBitRate(bitrate.mbps * 1_000_000)
-                .build()
+            if (useCodecSource) recorderBuilder.setVideoCapabilitiesSource(Recorder.VIDEO_CAPABILITIES_SOURCE_CODEC_CAPABILITIES)
+            val recorder = recorderBuilder.build()
             fun names(list: List<Quality>) = list.mapNotNull { q -> VideoResolution.entries.firstOrNull { it.quality == q }?.label }
                 .ifEmpty { listOf("none") }.joinToString("/")
             val cameraName = when {
@@ -698,8 +707,10 @@ class CameraController(private val activity: ComponentActivity) {
                 lens.ratio < 1f -> "ultra-wide (camera ${lens.id})"
                 else -> "telephoto (camera ${lens.id})"
             }
-            videoQualitiesText = "$cameraName · SDR ${names(videoCaps.getSupportedQualities(DynamicRange.SDR))}" +
-                if (hdrSupported) " · 10-bit HDR ${names(videoCaps.getSupportedQualities(DynamicRange.HLG_10_BIT))}" else ""
+            videoQualitiesText = "$cameraName · profiles: SDR ${names(videoCaps.getSupportedQualities(DynamicRange.SDR))}" +
+                (if (hdrSupported) ", 10-bit HDR ${names(videoCaps.getSupportedQualities(DynamicRange.HLG_10_BIT))}" else "") +
+                " · camera+encoder (${range.let { if (it == DynamicRange.SDR) "SDR" else "HDR" }}): ${names(codecQualities)}" +
+                if (useCodecSource) " · using camera+encoder sizes" else ""
             if (wanted !in qualities) {
                 // Say which camera / profile lacks it: on many phones only the main camera offers 4K to other apps,
                 // and 10-bit HDR often stops at 1080p.
