@@ -44,6 +44,7 @@ import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.FallbackStrategy
 import androidx.camera.video.FileOutputOptions
+import androidx.camera.video.Quality
 import androidx.camera.video.QualitySelector
 import androidx.camera.video.Recorder
 import androidx.camera.video.Recording
@@ -344,6 +345,7 @@ class CameraController(private val activity: ComponentActivity) {
     private var teleRatios: List<Float> = emptyList()
     /** The separate lens currently bound, or null for the main camera. */
     private var activeLens: SeparateLens? = null
+    private var videoQualitiesText = "not checked yet (open Video mode)"
 
     /** What the current camera session was bound with, so a lens switch during a recording can rebind the same use cases. */
     private class SessionArgs(
@@ -689,7 +691,25 @@ class CameraController(private val activity: ComponentActivity) {
                 .setQualitySelector(QualitySelector.from(wanted, FallbackStrategy.lowerQualityOrHigherThan(wanted)))
                 .setTargetVideoEncodingBitRate(bitrate.mbps * 1_000_000)
                 .build()
-            if (wanted !in qualities) toast = "${videoResolution.label} isn't available here · using the closest size"
+            fun names(list: List<Quality>) = list.mapNotNull { q -> VideoResolution.entries.firstOrNull { it.quality == q }?.label }
+                .ifEmpty { listOf("none") }.joinToString("/")
+            val cameraName = when {
+                lens == null -> "main camera ${c2.cameraId}"
+                lens.ratio < 1f -> "ultra-wide (camera ${lens.id})"
+                else -> "telephoto (camera ${lens.id})"
+            }
+            videoQualitiesText = "$cameraName · SDR ${names(videoCaps.getSupportedQualities(DynamicRange.SDR))}" +
+                if (hdrSupported) " · 10-bit HDR ${names(videoCaps.getSupportedQualities(DynamicRange.HLG_10_BIT))}" else ""
+            if (wanted !in qualities) {
+                // Say which camera / profile lacks it: on many phones only the main camera offers 4K to other apps,
+                // and 10-bit HDR often stops at 1080p.
+                toast = "${videoResolution.label} isn't offered " + when {
+                    hdr -> "in 10-bit HDR"
+                    lens != null && lens.ratio < 1f -> "by the ultra-wide"
+                    lens != null -> "by the telephoto"
+                    else -> "by this camera"
+                } + " to apps · recording at the closest size"
+            }
             val videoBuilder = VideoCapture.Builder(recorder)
                 .setDynamicRange(range)
                 .setTargetRotation(targetRotation)
@@ -1554,6 +1574,7 @@ class CameraController(private val activity: ComponentActivity) {
             appendLine("EIS: ${named(resultEis, listOf("off", "on", "preview"))} · OIS: ${named(resultOis, listOf("off", "on"))}" +
                 " · horizon engine: ${if (processor.stabilizer != null) "gyro 3-axis" else if (horizonActive) "level lock" else "off"}")
             appendLine("Lenses: $lensLayoutText")
+            appendLine("Video sizes offered: $videoQualitiesText")
             appendLine("Motion blur samples: ${processor.blurTaps}/8 (adapts to GPU load)")
             appendLine("Video frames drawn: ${processor.videoFrames} · clock jump at last lens switch: ${processor.lastVideoClockJumpMs?.let { "$it ms (corrected)" } ?: "none"}")
             appendLine("Lens now: ${lastPhysicalCameraId ?: "not reported"} · zoom ${resultZoomRatio?.let { "%.2f×".format(Locale.US, it) } ?: "?"} · lenses used in last recording: $lastRecordingLenses")
