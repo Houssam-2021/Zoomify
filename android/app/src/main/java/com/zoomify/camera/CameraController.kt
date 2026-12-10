@@ -346,6 +346,7 @@ class CameraController(private val activity: ComponentActivity) {
     /** The separate lens currently bound, or null for the main camera. */
     private var activeLens: SeparateLens? = null
     private var videoQualitiesText = "not checked yet (open Video mode)"
+    private var videoSizeRetryText = "not tried"
 
     /** What the current camera session was bound with, so a lens switch during a recording can rebind the same use cases. */
     private class SessionArgs(
@@ -759,11 +760,30 @@ class CameraController(private val activity: ComponentActivity) {
 
         val wantFps = if (isVideo) frameRate else null
         var boundTargets = effectTargets
-        val bound = bindSession(provider, selector, cameraInfo, useCases, effectTargets, wantFps, forceRange, camera2Fps60, measuredBelow60)
+        var bound = bindSession(provider, selector, cameraInfo, useCases, effectTargets, wantFps, forceRange, camera2Fps60, measuredBelow60)
             ?: if (effectTargets != null) {
                 boundTargets = null
                 bindSession(provider, selector, cameraInfo, useCases, null, wantFps, forceRange, camera2Fps60, measuredBelow60)
             } else null
+        videoSizeRetryText = "not needed"
+        if (BuildConfig.LAB && bound != null && isVideo && videoTooSmall() && wantFps == 30 && forceRange == null) {
+            // Lab experiment (Galaxy A36): CameraX drops sizes whose reported top speed is a hair under the fixed
+            // 30 fps session range (4K at 29.97 fps), although the camera records 4K/30 for other apps. Retry once
+            // without the fixed range; the camera then picks its own 30 fps range.
+            val before = videoCapture?.resolutionInfo?.resolution
+            val retry = bindSession(provider, selector, cameraInfo, useCases, boundTargets, wantFps, null, camera2Fps60,
+                measuredBelow60, fixedRange = false)
+            if (retry != null) {
+                bound = retry
+                val after = videoCapture?.resolutionInfo?.resolution
+                videoSizeRetryText = "without the fixed 30 fps range: ${before?.let { "${it.width}×${it.height}" }} → " +
+                    "${after?.let { "${it.width}×${it.height}" }}"
+            } else {
+                videoSizeRetryText = "retry without the fixed range failed to bind"
+                bound = bindSession(provider, selector, cameraInfo, useCases, boundTargets, wantFps, forceRange,
+                    camera2Fps60, measuredBelow60)
+            }
+        }
         lastSession = if (bound != null) {
             SessionArgs(useCases.toList(), boundTargets, wantFps, forceRange, camera2Fps60, measuredBelow60)
         } else null
@@ -900,6 +920,7 @@ class CameraController(private val activity: ComponentActivity) {
         provider: ProcessCameraProvider, selector: CameraSelector, cameraInfo: CameraInfo,
         useCases: List<UseCase>, effectTargets: Int?, wantFps: Int?,
         forceRange: Range<Int>?, camera2Fps60: Boolean, measuredBelow60: Boolean,
+        fixedRange: Boolean = true,
     ): Camera? = try {
         val effects: List<CameraEffect> =
             if (effectTargets != null) listOf(ZoomBlurEffect(effectTargets, processor)) else emptyList()
@@ -910,7 +931,7 @@ class CameraController(private val activity: ComponentActivity) {
         // A guaranteed CameraX range where it lists one; otherwise 60 fps is requested through Camera2
         // (forceRange, already set on the use cases) when the phone's own capabilities allow it.
         val sessionFps = when {
-            wantFps == null -> null
+            wantFps == null || !fixedRange -> null
             wantFps == 60 && cameraxFixed60 -> 60
             wantFps == 60 && forceRange != null -> null
             fixed(30) -> 30
@@ -963,10 +984,39 @@ class CameraController(private val activity: ComponentActivity) {
      * Tells the user when the camera session gave a smaller video size than chosen. A phone may support 4K yet
      * refuse it next to a separate preview stream (Galaxy A36, Sensor HQ path); the Cinematic path shares one stream.
      */
+    private fun videoTooSmall(): Boolean {
+        val got = videoCapture?.resolutionInfo?.resolution ?: return false
+        return max(got.width, got.height) < videoResolution.width - 64
+    }
+
+    /** Camera2 facts about 4K on this camera, for the diagnostics report. */
+    private fun video4kFacts(cameraId: String): String = runCatching {
+        val manager = activity.getSystemService(android.hardware.camera2.CameraManager::class.java)
+        val chars = manager.getCameraCharacteristics(cameraId)
+        val level = when (chars.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)) {
+            CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY -> "legacy"
+            CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED -> "limited"
+            CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL -> "full"
+            CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> "level 3"
+            CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_EXTERNAL -> "external"
+            else -> "?"
+        }
+        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val big = map?.getOutputSizes(android.graphics.ImageFormat.PRIVATE)
+            ?.filter { it.width >= 3800 && it.height >= 2100 && it.height <= it.width * 9 / 16 + 64 }
+            ?.joinToString { size ->
+                val ns = map.getOutputMinFrameDuration(android.graphics.ImageFormat.PRIVATE, size)
+                "${size.width}×${size.height} max " + if (ns > 0) "%.2f fps".format(Locale.US, 1e9 / ns) else "?"
+            }?.ifEmpty { null } ?: "no 4K-class stream"
+        val recorderMax = map?.getOutputSizes(android.media.MediaRecorder::class.java)?.maxByOrNull { it.width * it.height }
+        "camera $cameraId hardware $level · 16:9 4K streams: $big · largest MediaRecorder size " +
+            (recorderMax?.let { "${it.width}×${it.height}" } ?: "?")
+    }.getOrDefault("unknown")
+
     private fun reportVideoSizeFallback() {
         if (mode != CaptureMode.VIDEO) return
         val got = videoCapture?.resolutionInfo?.resolution ?: return
-        if (max(got.width, got.height) >= videoResolution.width - 64) return
+        if (!videoTooSmall()) return
         toast = "This camera gave ${got.width}×${got.height}, not ${videoResolution.label}, in ${effectivePath.label}" +
             if (effectivePath == VideoPath.SENSOR_HQ) " · try the Cinematic path for ${videoResolution.label}" else ""
     }
@@ -1599,6 +1649,8 @@ class CameraController(private val activity: ComponentActivity) {
                 " · horizon engine: ${if (processor.stabilizer != null) "gyro 3-axis" else if (horizonActive) "level lock" else "off"}")
             appendLine("Lenses: $lensLayoutText")
             appendLine("Video sizes offered: $videoQualitiesText")
+            camera?.let { appendLine("4K facts: ${video4kFacts(Camera2CameraInfo.from(it.cameraInfo).cameraId)}") }
+            if (BuildConfig.LAB) appendLine("4K retry (Lab): $videoSizeRetryText")
             appendLine("Motion blur samples: ${processor.blurTaps}/8 (adapts to GPU load)")
             appendLine("Video frames drawn: ${processor.videoFrames} · clock jump at last lens switch: ${processor.lastVideoClockJumpMs?.let { "$it ms (corrected)" } ?: "none"}")
             appendLine("Lens now: ${lastPhysicalCameraId ?: "not reported"} · zoom ${resultZoomRatio?.let { "%.2f×".format(Locale.US, it) } ?: "?"} · lenses used in last recording: $lastRecordingLenses")
