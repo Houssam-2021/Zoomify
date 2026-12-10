@@ -956,6 +956,19 @@ class CameraController(private val activity: ComponentActivity) {
         if (!(BuildConfig.SMOOTH_LENS_HOP && lensHopInProgress)) zoomAnimator.snapTo(if (keepZoom) previousZoom else 1f)
         applyExposure()
         if (torchOn) camera.cameraControl.enableTorch(true)
+        reportVideoSizeFallback()
+    }
+
+    /**
+     * Tells the user when the camera session gave a smaller video size than chosen. A phone may support 4K yet
+     * refuse it next to a separate preview stream (Galaxy A36, Sensor HQ path); the Cinematic path shares one stream.
+     */
+    private fun reportVideoSizeFallback() {
+        if (mode != CaptureMode.VIDEO) return
+        val got = videoCapture?.resolutionInfo?.resolution ?: return
+        if (max(got.width, got.height) >= videoResolution.width - 64) return
+        toast = "This camera gave ${got.width}×${got.height}, not ${videoResolution.label}, in ${effectivePath.label}" +
+            if (effectivePath == VideoPath.SENSOR_HQ) " · try the Cinematic path for ${videoResolution.label}" else ""
     }
 
     private fun updateZoomRange(lo: Float, hi: Float) {
