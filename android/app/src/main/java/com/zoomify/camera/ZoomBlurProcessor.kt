@@ -23,8 +23,10 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.util.concurrent.Executor
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.min
+import kotlin.math.sin
 
 /** How long a frame may wait for the camera to report its applied zoom before drawing anyway. */
 private const val APPLIED_ZOOM_WAIT_MS = 25L
@@ -133,6 +135,8 @@ class ZoomBlurProcessor : SurfaceProcessor {
      */
     @Volatile var blurTaps = 8
         private set
+    /** Blur taps a 4K recording uses at the moment (for diagnostics). */
+    val bigRecordingTaps: Int get() = bigOutputTaps(blurTaps)
     private var drawCostNs = 0.0
     private var frameIntervalNs = 33_333_333.0
     private var lastFrameTimestamp = 0L
@@ -427,11 +431,13 @@ class ZoomBlurProcessor : SurfaceProcessor {
                 if (portraitActive()) {
                     ensurePortraitBuffers(target)
                     GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, target.portraitFbos[0])
-                    drawCamera(target.width, target.height, digital, blur * grade.blurScale, grade, 0f, seed, dummyTexture, angle, warp)
+                    drawCamera(target.width, target.height, digital, blur * grade.blurScale, grade, 0f, seed, dummyTexture, angle, warp,
+                        recordingTaps(target))
                     drawPortrait(target, target.portraitTextures[0], mirrored)
                 } else {
                     GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
-                    drawCamera(target.width, target.height, digital, blur * grade.blurScale, grade, 0f, seed, dummyTexture, angle, warp)
+                    drawCamera(target.width, target.height, digital, blur * grade.blurScale, grade, 0f, seed, dummyTexture, angle, warp,
+                        recordingTaps(target))
                 }
                 EGLExt.eglPresentationTimeANDROID(display, target.surface, continuousVideoTimestamp(timestamp))
                 drawWatermark(target)
@@ -441,6 +447,14 @@ class ZoomBlurProcessor : SurfaceProcessor {
         }
         adaptBlurTaps(System.nanoTime() - drawStart, timestamp)
     }
+
+    /**
+     * Motion-blur samples for a recording. A 4K frame has four times the pixels of 1080p and its blur taps land far
+     * apart in the camera image, so 4K uses about 5/8 of the preview's count (8 -> 5, at least 3); the per-pixel
+     * jitter keeps the streak smooth, and the blur only exists while the zoom moves.
+     */
+    private fun recordingTaps(target: Target): Int =
+        if (target.width.toLong() * target.height > BIG_OUTPUT_PIXELS) bigOutputTaps(blurTaps) else blurTaps
 
     /** Determinant of the 2D (upper-left) part of a column-major 4x4 matrix. */
     private fun det2(m: FloatArray): Float = m[0] * m[5] - m[4] * m[1]
@@ -502,6 +516,7 @@ class ZoomBlurProcessor : SurfaceProcessor {
     private fun drawCamera(
         width: Int, height: Int, digital: Float, blur: Float, grade: OutputGrade,
         historyMix: Float, seed: Float, historyTexture: Int, angle: Float, warp: FloatArray?,
+        taps: Int = blurTaps,
     ) {
         val p = mainProgram
         GLES20.glViewport(0, 0, width, height)
@@ -520,7 +535,7 @@ class ZoomBlurProcessor : SurfaceProcessor {
         GLES20.glUniformMatrix4fv(uniform(p, "uTexMatrix"), 1, false, outputMatrix, 0)
         GLES20.glUniform1f(uniform(p, "uDigitalZoom"), maxOf(1f, digital))
         GLES20.glUniform1f(uniform(p, "uBlur"), blur)
-        GLES20.glUniform1f(uniform(p, "uTaps"), blurTaps.toFloat())
+        GLES20.glUniform1f(uniform(p, "uTaps"), taps.toFloat())
         GLES20.glUniform1f(uniform(p, "uHistoryMix"), historyMix)
         GLES20.glUniform1f(uniform(p, "uSeed"), seed)
         GLES20.glUniform1f(uniform(p, "uTransform"), grade.transform.toFloat())
@@ -531,7 +546,10 @@ class ZoomBlurProcessor : SurfaceProcessor {
         GLES20.glUniform1f(uniform(p, "uLutSize"), maxOf(2, lutSize).toFloat())
         val stabOn = grade.horizon && warp != null
         // With the gyro stabiliser, levelling is part of its warp; otherwise horizon lock rotates the output.
-        GLES20.glUniform1f(uniform(p, "uAngle"), if (grade.horizon && !stabOn) angle else 0f)
+        // The rotation's sine and cosine are worked out once here instead of in every pixel (and every blur tap).
+        val rotation = if (grade.horizon && !stabOn) angle else 0f
+        GLES20.glUniform1f(uniform(p, "uRotOn"), if (rotation != 0f) 1f else 0f)
+        GLES20.glUniform2f(uniform(p, "uRotCS"), cos(-rotation), sin(-rotation))
         GLES20.glUniform1f(uniform(p, "uStabOn"), if (stabOn) 1f else 0f)
         if (stabOn) {
             GLES20.glUniformMatrix3fv(uniform(p, "uStabTop"), 1, false, warp!!, 0)
@@ -1104,7 +1122,8 @@ uniform float uSaturation;
 uniform float uShaped;
 uniform float uLutOn;
 uniform float uLutSize;
-uniform float uAngle;
+uniform float uRotOn;
+uniform vec2 uRotCS;
 uniform float uCrop;
 uniform float uAspect;
 uniform float uStabOn;
@@ -1119,14 +1138,21 @@ const float LOG_L1 = 0.042644;
 
 vec3 toLinear(vec3 c) { return pow(max(c, vec3(0.0)), vec3(2.2)); }
 vec3 toGamma(vec3 c) { return pow(max(c, vec3(0.0)), vec3(1.0 / 2.2)); }
+// Camera samples are blurred in (near-)linear light with gamma 2.0: a square and a square root instead of two
+// pow() per channel per tap. Unblurred pixels come back exactly as they went in.
+vec3 camDecode(vec3 c) { return c * c; }
+vec3 camEncode(vec3 c) { return sqrt(max(c, vec3(0.0))); }
 
 // Output position -> camera texture: horizon-lock rotation + crop, then digital zoom, then CameraX's transform.
 vec3 cameraAt(vec2 uv) {
-    vec2 d = (uv - vec2(0.5)) * vec2(uAspect, 1.0);
-    float s = sin(-uAngle);
-    float c = cos(-uAngle);
-    d = vec2(c * d.x - s * d.y, s * d.x + c * d.y);
-    vec2 p = vec2(0.5) + d / vec2(uAspect, 1.0) / (uCrop * uDigitalZoom);
+    vec2 p;
+    if (uRotOn > 0.5) {
+        vec2 d = (uv - vec2(0.5)) * vec2(uAspect, 1.0);
+        d = vec2(uRotCS.x * d.x - uRotCS.y * d.y, uRotCS.y * d.x + uRotCS.x * d.y);
+        p = vec2(0.5) + d / vec2(uAspect, 1.0) / (uCrop * uDigitalZoom);
+    } else {
+        p = vec2(0.5) + (uv - vec2(0.5)) / (uCrop * uDigitalZoom);
+    }
     vec2 tex = (uTexMatrix * vec4(p, 0.0, 1.0)).xy;
     if (uStabOn > 0.5) {
         // Gyro stabiliser: virtual (steady, level) camera -> real camera, per sensor row (rolling shutter).
@@ -1135,7 +1161,7 @@ vec3 cameraAt(vec2 uv) {
         vec3 h = (uStabTop * (1.0 - row) + uStabBottom * row) * vec3(tex, 1.0);
         tex = h.xy / h.z;
     }
-    return toLinear(texture2D(uCamera, tex).rgb);
+    return camDecode(texture2D(uCamera, tex).rgb);
 }
 
 vec3 linToLog(vec3 x) { return 0.06 + 0.88 * (log2(max(x, vec3(0.0)) + LOG_C) - LOG_L0) / (LOG_L1 - LOG_L0); }
@@ -1185,7 +1211,7 @@ void main() {
         color = acc / weightSum;
     }
 
-    vec3 c = toGamma(color);
+    vec3 c = camEncode(color);
     if (uTransform > 1.5) {
         c = linToLog(toLinear(c) * 0.5);
     } else if (uTransform > 0.5) {
@@ -1211,6 +1237,12 @@ void main() {
 """
 
         const val SUBJECT_DEPTH = 0.15f
+
+        /** Outputs above this many pixels (4K) blur with fewer taps. */
+        const val BIG_OUTPUT_PIXELS = 4_000_000L
+
+        /** Blur taps for a 4K output: about 5/8 of the preview's (8 -> 5), at least 3. */
+        fun bigOutputTaps(taps: Int): Int = (taps * 5 / 8).coerceAtLeast(3)
 
         /** Half size: per-pixel blur radius (0..1 of the largest), from the edge-refined subject mask. */
         const val PORTRAIT_COC_SHADER = """

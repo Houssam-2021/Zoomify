@@ -1683,7 +1683,7 @@ class CameraController(private val activity: ComponentActivity) {
             appendLine("Video sizes offered: $videoQualitiesText")
             camera?.let { appendLine("4K facts: ${video4kFacts(Camera2CameraInfo.from(it.cameraInfo).cameraId)}") }
             if (BuildConfig.LAB) appendLine("4K retry (Lab): $videoSizeRetryText")
-            appendLine("Motion blur samples: ${processor.blurTaps}/8 (adapts to GPU load)")
+            appendLine("Motion blur samples: ${processor.blurTaps}/8 (adapts to GPU load; 4K recording uses ${processor.bigRecordingTaps})")
             appendLine("Video frames drawn: ${processor.videoFrames} · clock jump at last lens switch: ${processor.lastVideoClockJumpMs?.let { "$it ms (corrected)" } ?: "none"}")
             appendLine("Lens now: ${lastPhysicalCameraId ?: "not reported"} · zoom ${resultZoomRatio?.let { "%.2f×".format(Locale.US, it) } ?: "?"} · lenses used in last recording: $lastRecordingLenses")
             append("Last recording: ${lastRecordingFps.ifEmpty { "none yet" }}")
