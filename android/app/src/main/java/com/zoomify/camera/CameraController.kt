@@ -206,6 +206,8 @@ class CameraController(private val activity: ComponentActivity) {
     var frameRate by mutableIntStateOf(30); private set
     var fps60Supported by mutableStateOf(false); private set
     var activeFps by mutableIntStateOf(30); private set
+    /** Settings note when this camera limits 4K to fewer fps than chosen (Galaxy A36: 4K only up to 24 fps). */
+    var fps4kNote by mutableStateOf(""); private set
     /** Why 60 fps is or isn't available here (from the phone's Camera2 capabilities and the measured rate). */
     var fps60Reason by mutableStateOf(""); private set
     /** The camera's real frame rate, measured from frame timestamps (0 until known). */
@@ -932,6 +934,7 @@ class CameraController(private val activity: ComponentActivity) {
         // (forceRange, already set on the use cases) when the phone's own capabilities allow it.
         val sessionFps = when {
             wantFps == null || !fixedRange -> null
+            wantFps == 24 -> if (fixed(24)) 24 else null
             wantFps == 60 && cameraxFixed60 -> 60
             wantFps == 60 && forceRange != null -> null
             fixed(30) -> 30
@@ -951,7 +954,11 @@ class CameraController(private val activity: ComponentActivity) {
             forceRange != null -> "${forceRange.lower}-${forceRange.upper} (Camera2 request)"
             else -> "auto"
         }
-        activeFps = if (wantFps == 60 && (cameraxFixed60 || forceRange != null)) 60 else 30
+        activeFps = when {
+            wantFps == 60 && (cameraxFixed60 || forceRange != null) -> 60
+            wantFps == 24 && sessionFps == 24 -> 24
+            else -> 30
+        }
         camera
     } catch (e: Exception) {
         Log.w("Zoomify", "Binding failed (effect=${effectTargets != null})", e)
@@ -1014,12 +1021,37 @@ class CameraController(private val activity: ComponentActivity) {
     }.getOrDefault("unknown")
 
     private fun reportVideoSizeFallback() {
+        fps4kNote = ""
         if (mode != CaptureMode.VIDEO) return
         val got = videoCapture?.resolutionInfo?.resolution ?: return
         if (!videoTooSmall()) return
+        val cameraId = camera?.let { Camera2CameraInfo.from(it.cameraInfo).cameraId }
+        val top = cameraId?.let { maxFpsAt(it, videoResolution.width, videoResolution.height) } ?: 0
+        // The camera's own limit for this size: e.g. the Galaxy A36 streams 4K to apps at up to 24 fps only.
+        if (top in 1 until activeFps) {
+            fps4kNote = "This camera gives apps ${videoResolution.label} at up to $top fps: choose ${if (top >= 24) "24" else "$top"} fps " +
+                "for ${videoResolution.label}. "
+            toast = "${videoResolution.label} on this camera goes up to $top fps · recording ${got.width}×${got.height} at " +
+                "$activeFps fps · choose 24 fps in Settings for ${videoResolution.label}"
+            return
+        }
         toast = "This camera gave ${got.width}×${got.height}, not ${videoResolution.label}, in ${effectivePath.label}" +
             if (effectivePath == VideoPath.SENSOR_HQ) " · try the Cinematic path for ${videoResolution.label}" else ""
     }
+
+    /** The fastest the camera streams a size close to [w]×[h] (same 16:9 class), from Camera2; 0 if unknown. */
+    private fun maxFpsAt(cameraId: String, w: Int, h: Int): Int = runCatching {
+        val map = activity.getSystemService(android.hardware.camera2.CameraManager::class.java)
+            .getCameraCharacteristics(cameraId).get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            ?: return 0
+        val sizes = map.getOutputSizes(android.graphics.ImageFormat.PRIVATE)
+            ?.filter { it.width >= w - 64 && it.height >= h - 64 && abs(it.width * 9 - it.height * 16) < it.width / 4 }
+            .orEmpty()
+        sizes.maxOfOrNull { size ->
+            val ns = map.getOutputMinFrameDuration(android.graphics.ImageFormat.PRIVATE, size)
+            if (ns > 0) (1e9 / ns + 0.5).toInt() else 0
+        } ?: 0
+    }.getOrDefault(0)
 
     private fun updateZoomRange(lo: Float, hi: Float) {
         hardwareMinZoom = lo

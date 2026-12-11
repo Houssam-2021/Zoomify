@@ -74,7 +74,7 @@ data class SavedSettings(
                 frontCamera = bool("frontCamera", d.frontCamera),
                 videoResolution = enumOr(m["videoResolution"], d.videoResolution),
                 bitrate = enumOr(m["bitrate"], d.bitrate),
-                frameRate = m["frameRate"]?.toIntOrNull()?.takeIf { it == 30 || it == 60 } ?: d.frameRate,
+                frameRate = m["frameRate"]?.toIntOrNull()?.takeIf { it == 24 || it == 30 || it == 60 } ?: d.frameRate,
                 videoPath = enumOr(m["videoPath"], d.videoPath),
                 videoProfile = enumOr(m["videoProfile"], d.videoProfile),
                 stabilization = enumOr(m["stabilization"], d.stabilization),

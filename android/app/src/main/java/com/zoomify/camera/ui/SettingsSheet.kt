@@ -150,9 +150,10 @@ fun SettingsSheet(c: CameraController, onDismiss: () -> Unit) {
             Choices("Video bitrate target", c.bitrate.label, VideoBitrate.entries, c.bitrate, { it.label },
                 onSelect = c::chooseBitrate,
                 note = "50 Mb/s ≈ 375 MB/minute. The phone's encoder may cap very high targets.")
-            Choices("Frame rate", "${c.activeFps} fps", listOf(30, 60), c.frameRate, { "$it fps" },
-                enabled = { it == 30 || c.fps60Supported }, onSelect = c::chooseFrameRate,
-                note = (if (c.fps60Supported) "60 fps at ${c.videoResolution.label}: ${c.fps60Reason}"
+            Choices("Frame rate", "${c.activeFps} fps", listOf(24, 30, 60), c.frameRate,
+                { if (it == 24) "24 fps · cinema" else "$it fps" },
+                enabled = { it != 60 || c.fps60Supported }, onSelect = c::chooseFrameRate,
+                note = c.fps4kNote + (if (c.fps60Supported) "60 fps at ${c.videoResolution.label}: ${c.fps60Reason}"
                 else "No 60 fps at ${c.videoResolution.label} in this mode. ${c.fps60Reason} Try 1080p or Sensor HQ.") +
                     (if (c.measuredFps > 0) " Camera is delivering ${c.measuredFps} fps now (measured)." else ""))
             Choices("Video recording path", c.effectivePath.label, VideoPath.entries, c.videoPath, { it.label },
