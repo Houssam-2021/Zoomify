@@ -94,6 +94,15 @@ jobs:
           path: ${{ runner.temp }}/MegaCam-Lab.apk
           retention-days: 14
 
+      # R8 mapping for MegaCam Lab: turns renamed classes in a crash log back into real names.
+      - name: Upload MegaCam Lab R8 mapping
+        uses: actions/upload-artifact@v4
+        with:
+          name: MegaCam-Lab-mapping
+          path: android/app/build/outputs/mapping/lab/mapping.txt
+          if-no-files-found: warn
+          retention-days: 14
+
       # MegaCam Lab runs on Android 7+: list any call that needs a newer Android (informational, never fails the build).
       - name: MegaCam Lab Android 7 API check
         continue-on-error: true

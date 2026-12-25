@@ -42,6 +42,10 @@ android {
             buildConfigField("boolean", "SMOOTH_LENS_HOP", "true")
             buildConfigField("boolean", "LAB", "true")
             matchingFallbacks += listOf("debug")
+            // R8 (code shrinking and obfuscation), required by Google Play from February 2027. Tried in Lab first.
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
 
