@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
-# check-site.sh BASE_URL : fails on any broken page, link, redirect, HTTPS or download problem.
+# check-site.sh BASE_URL : fails on any broken page, link, redirect, HTTPS or Google Play link problem.
 set -uo pipefail
-BASE=${1%/}; ok=1; REPO=Houssam-2021/Zoomify
-LATEST=$(curl -sS -o /dev/null -w '%{redirect_url}' "https://github.com/$REPO/releases/latest" | sed 's#.*/tag/##')
-echo "Latest verified release: $LATEST"
+BASE=${1%/}; ok=1; PLAY="https://play.google.com/store/apps/details?id=com.zoomify.camera"
 check() { code=$(curl -sS -o /dev/null -w '%{http_code}' "$BASE$1"); echo "$code $1"; [ "$code" = "$2" ] || { echo "  expected $2"; ok=0; }; }
 # follows PATH through at most 5 redirects; it must end with HTTP 200 on this same site (no loops, no off-site hop).
 follow() {
@@ -15,17 +13,10 @@ check / 200; check /help 200; check /privacy 200; check /contact 200; check /bet
 check /robots.txt 200; check /sitemap.xml 200; check /this-page-does-not-exist 404
 # Old .html addresses must still work (Cloudflare 308-redirects them to the pretty URL).
 follow /help.html; follow /privacy.html; follow /contact.html; follow /beta.html
-for path in /download /Zoomify.apk; do
-  final=$(curl -sS -L -o /tmp/site.apk -w '%{http_code} %{url_effective}' "$BASE$path")
-  hops=$(curl -sS -L -o /dev/null -w '%{num_redirects}' "$BASE$path")
-  echo "$path -> $hops redirects -> HTTP ${final%% *}, $(stat -c %s /tmp/site.apk) bytes"
-  [ "${final%% *}" = 200 ] && [ "$(stat -c %s /tmp/site.apk)" -gt 1000000 ] || ok=0
-  want=$(curl -sS -L "https://github.com/$REPO/releases/download/$LATEST/Zoomify.apk.sha256" | cut -d' ' -f1)
-  got=$(sha256sum /tmp/site.apk | cut -d' ' -f1)
-  [ -n "$want" ] && [ "$got" = "$want" ] && echo "  sha256 matches $LATEST: $got" || { echo "  sha256 $got != $LATEST $want"; ok=0; }
+for path in /download /Zoomify.apk /release-notes; do
+  loc=$(curl -sS -o /dev/null -w '%{redirect_url}' "$BASE$path"); echo "$path -> $loc"
+  [ "$loc" = "$PLAY" ] || { echo "  expected $PLAY"; ok=0; }
 done
-loc=$(curl -sS -o /dev/null -w '%{redirect_url}' "$BASE/release-notes"); echo "/release-notes -> $loc"
-[[ "$loc" == "https://github.com/$REPO/releases/latest" ]] || ok=0
 case "$BASE" in https://*)
   http="http://${BASE#https://}"
   code=$(curl -sS -o /dev/null -w '%{http_code} %{redirect_url}' "$http/"); echo "HTTP -> $code"
@@ -34,7 +25,11 @@ esac
 # Fetch bodies into variables first: piping curl into "grep -q" can kill curl with SIGPIPE (curl error 23).
 HOME_HTML=$(curl -sS -L "$BASE/") || { echo "could not fetch home page"; ok=0; }
 HELP_HTML=$(curl -sS -L "$BASE/help") || { echo "could not fetch help page"; ok=0; }
-grep -F 'href="/download"' >/dev/null <<<"$HOME_HTML" || { echo "home page has no /download link"; ok=0; }
+BETA_HTML=$(curl -sS -L "$BASE/beta") || { echo "could not fetch beta page"; ok=0; }
+for html in "$HOME_HTML" "$HELP_HTML" "$BETA_HTML"; do
+  grep -F "href=\"$PLAY\"" >/dev/null <<<"$html" || { echo "a page has no Google Play link"; ok=0; }
+done
+grep -E 'href="/(download|Zoomify\.apk)"|releases/(latest|download)' >/dev/null <<<"$HOME_HTML$HELP_HTML$BETA_HTML" && { echo "site still links to an APK"; ok=0; }
 grep -F 'android-latest' >/dev/null <<<"$HOME_HTML$HELP_HTML" && { echo "site still mentions android-latest"; ok=0; }
 # Internal links: follow redirects (301/302/307/308) and require a successful final response.
 for page in / /help /privacy /contact /beta /404.html; do
@@ -46,8 +41,6 @@ for page in / /help /privacy /contact /beta /404.html; do
 done
 for href in $(curl -sS -L "$BASE/" "$BASE/help" "$BASE/privacy" "$BASE/contact" "$BASE/beta" | grep -oE 'href="https://[^"]+' | sed 's/href="//' | sort -u); do
   c=$(curl -sS -L -o /dev/null -w '%{http_code}' -A "Mozilla/5.0" "$href"); echo "$c $href"
-  # The Play listing only opens for testers until MegaCam is public, so a 404 there is expected.
-  [[ "$href" == https://play.google.com/store/apps/details?id=com.zoomify.camera && "$c" == 404 ]] && { echo "  (expected until public launch)"; continue; }
   [[ "$c" =~ ^(200|403|429)$ ]] || { echo "BROKEN external $href ($c)"; ok=0; }
 done
 [ $ok = 1 ] && echo "SITE CHECK PASSED: $BASE" || { echo "SITE CHECK FAILED: $BASE"; exit 1; }

@@ -4,10 +4,10 @@ Camera apps for **Android** (`android/`, Kotlin + Jetpack Compose + CameraX) and
 
 ## Android
 
-### Install the APK
+### Install
 
-**Download:** https://zoomify.houseli.site (or [GitHub Releases](https://github.com/Houssam-2021/Zoomify/releases/latest)).
-Requires Android 11 or newer.
+**MegaCam** (formerly Zoomify) is on [Google Play](https://play.google.com/store/apps/details?id=com.zoomify.camera). Requires Android 11 or newer.
+Website: https://zoomify.houseli.site. Its old `/download` and `/Zoomify.apk` links redirect to Google Play.
 
 ### Build, verify and publish (`.github/workflows/android.yml`)
 
@@ -78,7 +78,7 @@ project `zoomify` (`zoomify-b0l.pages.dev`) and never creates another one.
 
 | Inputs | What happens |
 |---|---|
-| (none) | Deploys a **preview**, then tests every page, link, download redirect, the APK checksum, HTTPS, and phone and desktop layout (Chromium) |
+| (none) | Deploys a **preview**, then tests every page, link, Google Play redirect, HTTPS, and phone and desktop layout (Chromium) |
 | `production` | Preview, tests, **production** at `https://zoomify-b0l.pages.dev`, then the tests again |
 | `production` + `switch_domain` | All of the above, then attaches `zoomify.houseli.site` to the project and changes its DNS record from Vercel to Pages. It logs the old record, waits until Pages serves the new build, and re-runs every test on the real domain. **If anything fails, it restores the old Vercel record automatically.** |
 

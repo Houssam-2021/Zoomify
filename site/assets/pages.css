@@ -1,4 +1,4 @@
-/* Shared style for Zoomify's secondary pages, matching the main page's design tokens. */
+/* Shared style for MegaCam's secondary pages, matching the main page's design tokens. */
 :root{--bg:#090a0f;--surface:#13141b;--surface-2:#191a22;--muted:#a09fa9;--text:#f4f2f3;--gold:#f5cc73;--gold-soft:#f9dda0;--line:rgba(255,255,255,.105);--radius:24px;--container:880px;color-scheme:dark}
 *{box-sizing:border-box}
 html{scroll-behavior:smooth}

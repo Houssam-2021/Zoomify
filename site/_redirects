@@ -1,6 +1,6 @@
-# "latest" is always the newest release published by the verified pipeline (android.yml marks each one Latest).
-/download        https://github.com/Houssam-2021/Zoomify/releases/latest/download/Zoomify.apk 302
-/Zoomify.apk     https://github.com/Houssam-2021/Zoomify/releases/latest/download/Zoomify.apk 302
-/release-notes   https://github.com/Houssam-2021/Zoomify/releases/latest 302
+# MegaCam is installed from Google Play. Old download links shared on TikTok etc. now open its Play page.
+/download        https://play.google.com/store/apps/details?id=com.zoomify.camera 302
+/Zoomify.apk     https://play.google.com/store/apps/details?id=com.zoomify.camera 302
+/release-notes   https://play.google.com/store/apps/details?id=com.zoomify.camera 302
 # Pretty URLs (/help, /privacy, /contact) are built into Cloudflare Pages: it serves help.html at /help and
 # 308-redirects /help.html -> /help. Do not add "/help /help.html" rules here; they would loop.
